@@ -1,12 +1,12 @@
 [package]
 name = "deployraft"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "SSH deployments"
 authors = ["Synframe Labs"]
 license = "Apache-2.0"
 homepage = "https://synframe.eu"
-repository = "https://github.com/Synframe-Labs/deployraft"
+repository = "https://github.com/SynframeLabs/deployraft"
 readme = "README.md"
 keywords = ["deploy", "ssh", "cli", "automation"]
 categories = ["command-line-utilities"]
