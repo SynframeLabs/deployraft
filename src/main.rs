@@ -1231,6 +1231,10 @@ mod tests {
     fn lists_apps_without_their_commands() {
         let list = |config: &Config| {
             let mut output = Vec::new();
+
+        let denied = "deploy@example.com: Permission denied (publickey).";
+        assert!(connection_hint(denied, &server, false).contains("ssh-agent"));
+        assert_eq!(connection_hint(denied, &server, true), "");
             list_apps(config, Path::new("/config.toml"), &mut output).unwrap();
             String::from_utf8(output).unwrap()
         };
