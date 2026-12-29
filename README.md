@@ -119,6 +119,7 @@ Commands run with `/bin/sh` in the app directory, without a terminal or standard
 - **The whole command must be valid from the start.** The server checks its syntax before running it. Put a command that first turns on special shell syntax, for example with `shopt -s extglob`, in a script on the server.
 - **Redirect the output of background processes,** for example `server >/dev/null 2>&1 &`. Otherwise deployraft waits until they end.
 - **No accounts restricted to another command.** If the server replaces the command, for example with `command="..."` in `authorized_keys`, deployraft cannot confirm the result and does not know whether the replacement ran, even when it reports that your command was not started.
+- **Nothing on the server may take over the session.** The account's startup files must not read standard input, and standard error must stay separate from standard output. Otherwise deployraft waits without an end and the command does not start.
 - **Keep secrets out of commands.** Commands appear in process lists and, with `--verbose`, in the log. Some shells also quote a command in their error messages, for example when one of its steps is killed, and deployraft shows these messages.
 
 ## JSON output

@@ -759,7 +759,9 @@ fn remote_script(app: &App) -> String {
     let directory = shell_quote(&app.directory);
     let command = shell_quote(&app.command);
     let refuse = |reason: &str| format!("{{ echo '{REFUSED}{reason}' >&2; exit 1; }}");
-    // The shell's own message is hidden, because bash quotes the command, which may contain secrets.
+    // Read from standard input, because older dash and BusyBox ignore -n together with -c and run
+    // the command. The shell's own message is hidden, because bash quotes the command, which may
+    // contain secrets.
     let check_syntax = format!(
         "printf '%s\\n' {command} | /bin/sh -n 2>/dev/null || {}",
         refuse("syntax")
@@ -819,6 +821,8 @@ fn follow(
     loop {
         line.clear();
 
+        // shortcut: waits without a limit for the ready line when the server hides standard error,
+        // add a time limit after the login when such servers have to be supported.
         // Losing these messages means the same as their end: the stage reached so far is final.
         if !matches!(messages.read_until(b'\n', &mut line), Ok(length) if length > 0) {
             return Ok((stage, connection_messages));
@@ -980,6 +984,8 @@ fn interpret(
                 app.directory
             ),
         ),
+        // shortcut: does not tell a lost connection to an account with a forced command from a
+        // refused login, recognize a finished login when such accounts have to be supported.
         (Stage::NotStarted, _) if ssh_failed => (
             Outcome::ConnectionFailed,
             format!(
@@ -1212,29 +1218,29 @@ mod tests {
             let script = remote_script(&app);
             // Older bash prints the text of a killed command.
             assert!(script.contains("2>&1; } 2>/dev/null;"), "{script}");
+            // Older dash and BusyBox run the command instead of checking it.
+            assert!(!script.contains("-n -c"), "{script}");
         }
 
         let asks_in_a_window = |has_terminal| {
             !ssh_command(&server, has_terminal)
                 .get_envs()
                 .any(|(name, value)| {
-            // Older dash and BusyBox run the command instead of checking it.
-            assert!(!script.contains("-n -c"), "{script}");
                     name == "SSH_ASKPASS_REQUIRE" && value.is_some_and(|value| value == "never")
                 })
         };
         assert!(asks_in_a_window(true));
         assert!(!asks_in_a_window(false));
+
+        let denied = "deploy@example.com: Permission denied (publickey).";
+        assert!(connection_hint(denied, &server, false).contains("ssh-agent"));
+        assert_eq!(connection_hint(denied, &server, true), "");
     }
 
     #[test]
     fn lists_apps_without_their_commands() {
         let list = |config: &Config| {
             let mut output = Vec::new();
-
-        let denied = "deploy@example.com: Permission denied (publickey).";
-        assert!(connection_hint(denied, &server, false).contains("ssh-agent"));
-        assert_eq!(connection_hint(denied, &server, true), "");
             list_apps(config, Path::new("/config.toml"), &mut output).unwrap();
             String::from_utf8(output).unwrap()
         };
