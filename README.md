@@ -76,6 +76,8 @@ at = "03:30"
 
 Passwords are never stored. SSH asks for them, and for key passphrases, in the terminal. Host keys are verified by OpenSSH as usual.
 
+Without a terminal, for example in CI or when run by a coding agent, SSH never asks, also not in a desktop window. A missing password, passphrase or host key confirmation then ends the run at once and nothing starts. Load the key into `ssh-agent` and connect to a new server once in a terminal to confirm its key.
+
 ## Usage
 
 ```sh
@@ -83,6 +85,7 @@ deployraft apps                     # list the configured apps
 deployraft deploy website           # run quietly, details go to the log
 deployraft website                  # short form of the line above
 deployraft --verbose deploy website # also print progress and remote output
+deployraft deploy website --json    # print the result as JSON
 deployraft --config ./deploy.toml deploy website
 ```
 
@@ -93,20 +96,62 @@ deployraft --config ./deploy.toml deploy website
 
 If an app has the same name as a command, for example `apps`, deploy it with `deployraft deploy apps`. In scripts, cron jobs and CI always use `deployraft deploy APP`, because a later version may add a command with the same name as your app.
 
-The exit status is zero on success and nonzero on failure, so deployraft works in scripts and CI.
+When a deployment fails, deployraft prints the reason, the last lines of the output and the path of the full log. In CI these lines end up in the job's log, so keep secrets out of the output of your commands.
+
+The exit status tells scripts and CI what happened:
+
+| Exit status | Meaning | Is it safe to run it again? |
+| --- | --- | --- |
+| `0` | The command succeeded, or the job was scheduled. | It would run or schedule it again. |
+| `1` | The command failed, or `at` did not accept the job. | Check the output first, some steps may have run. |
+| `2` | Nothing started: wrong arguments or configuration, a syntax error in the command, no such directory or no `at` on the server, or a local problem, for example with the log. | Yes, after fixing the problem. |
+| `3` | Nothing started: deployraft could not connect or log in. | Yes. |
+| `4` | Unknown: the connection ended before the result was known. | Not before checking the server, the command may still be running. |
+
+Any other exit status, or no JSON with `--json`, means that deployraft itself was interrupted, for example by a time limit or Ctrl+C. Treat it like `4`.
+
+The command starts only after deployraft and the server confirm the connection to each other, so a connection lost before that never leaves a deployment running.
 
 Commands run with `/bin/sh` in the app directory, without a terminal or standard input:
 
 - **Chain steps with `&&`.** Only the exit status of the whole command counts, so `a; b` reports success when `a` fails and `b` succeeds.
 - **No interactive prompts.** Commands that ask for input, including `sudo` with a password, will not work. Use `sudo -n` with a NOPASSWD rule if you need it.
-- **Keep secrets out of commands.** Commands appear in process lists and, with `--verbose`, in the log.
-- **Retry with care.** If the connection drops mid-run, the command may already have finished on the server. Check before running it again.
+- **The whole command must be valid from the start.** The server checks its syntax before running it. Put a command that first turns on special shell syntax, for example with `shopt -s extglob`, in a script on the server.
+- **Redirect the output of background processes,** for example `server >/dev/null 2>&1 &`. Otherwise deployraft waits until they end.
+- **No accounts restricted to another command.** If the server replaces the command, for example with `command="..."` in `authorized_keys`, deployraft cannot confirm the result and does not know whether the replacement ran, even when it reports that your command was not started.
+- **Nothing on the server may take over the session.** The account's startup files must not read standard input, and standard error must stay separate from standard output. Otherwise deployraft waits without an end and the command does not start.
+- **Keep secrets out of commands.** Commands appear in process lists and, with `--verbose`, in the log. Some shells also quote a command in their error messages, for example when one of its steps is killed, and deployraft shows these messages.
+
+## JSON output
+
+With `--json`, standard output contains exactly one JSON object, also when the arguments or the configuration are wrong. When you add `--verbose`, progress goes to standard error.
+
+```json
+{
+  "result": "command_failed",
+  "retry_safe": false,
+  "message": "the command failed with exit status 1. Some of its steps may have run, check the output before running it again",
+  "log_path": "/home/you/.local/state/deployraft/logs/website-1767052800-000000000-4242.log",
+  "log_tail": "npm error code ENOSPC"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `result` | `success`, `scheduled`, `command_failed`, `config_error`, `connection_failed` or `unknown`. The exit status matches it, as in the table above. |
+| `retry_safe` | `true` only when the command certainly did not start. |
+| `message` | The result in words, with a hint what to do. |
+| `log_path` | The full log, or `null` when the problem was found before creating it. |
+| `log_tail` | The last 50 lines printed by SSH and the command, at most 16 KB, or `null`. |
+
+`deployraft apps --json` prints `{"apps": [...]}`, each with `name`, `server`, `directory` and `at`, which is `null` when the app is not scheduled. A problem with the configuration is reported in the format above.
 
 ## AI agents
 
 A coding agent that runs deployraft in your terminal can check things on its own and still ask you before every deployment. In the agent's permission settings, allow only the commands that do not change the server, now `deployraft apps`, and let it ask about everything else.
 
-- **Do not allow `deployraft` as a whole, and do not only block `deployraft deploy`.** The short form `deployraft website` deploys too.
+- **Do not allow `deployraft` or `deployraft --json` as a whole, and do not only block `deployraft deploy`.** The short form `deployraft website` deploys too.
+- **Tell the agent to put `--json` after the command,** as in `deployraft apps --json`, so that the permission still matches. It then sees what happened, the last lines of the output and whether it may run the deployment again.
 - **This prevents mistakes, not misuse.** An agent that can use your SSH key can connect to the server without deployraft.
 
 ## Scheduling

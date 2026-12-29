@@ -15,7 +15,7 @@ cargo test --locked
 cargo package --locked
 ```
 
-Before committing, add `--allow-dirty` to `cargo package`, because it refuses uncommitted changes.
+Before committing, run `cargo package --locked --allow-dirty --target-dir target/package-check`. It refuses uncommitted changes without `--allow-dirty`, and in the shared target directory it makes later `cargo test` runs use an outdated program.
 
 Never test with your own configuration, because an app name alone starts a deployment. Use `cargo run -- --config <test file> ...`.
 
@@ -34,10 +34,11 @@ Results:
 - An unknown or interrupted result is never reported as success, and the message never suggests simply running the deployment again.
 - Deployraft never repeats a deployment command on its own.
 - A nonzero exit status always means that the deployment is not confirmed as successful.
+- A retry is called safe only when the deployment command certainly did not start.
+- Machine-readable output is one valid document on standard output. Progress and warnings then go to standard error, and text from the server cannot break the format.
 
 For features deployraft does not have yet:
 
-- Machine-readable output is one valid document on standard output. Progress and warnings then go to standard error, and text from the server cannot break the format.
 - A lock against overlapping deployments also holds when two start at the same moment.
 - A restriction of access is enforced on the server, not only by the local configuration.
 

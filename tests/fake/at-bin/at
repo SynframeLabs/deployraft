@@ -1,0 +1,4 @@
+#!/bin/sh
+read -r job
+echo "$*: $job"
+exit "$FAKE_AT"

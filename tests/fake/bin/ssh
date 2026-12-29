@@ -1,0 +1,17 @@
+#!/bin/sh
+# Runs the remote script, the last argument, on this machine, or fails like a real connection.
+
+for script; do :; done
+
+case "$FAKE_SSH" in
+    refused) echo 'ssh: connect to host example.com port 22: Connection refused' >&2; exit 255 ;;
+    new_key) echo 'Host key verification failed.' >&2; exit 255 ;;
+    changed_key)
+        echo '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' >&2
+        echo 'Host key verification failed.' >&2
+        exit 255
+        ;;
+    lost_before_start) /bin/sh -c "$script" </dev/null 2>/dev/null; exit 255 ;;
+    restricted) exit 0 ;;
+    *) exec /bin/sh -c "$script" ;;
+esac
