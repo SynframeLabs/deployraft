@@ -12,7 +12,7 @@ No agent on the server: it only needs SSH, `/bin/sh` and, for scheduling, `at`.
 
 ## Installation
 
-Requires Rust and local OpenSSH. Runs on Linux and macOS, deploys to Linux servers.
+Requires Rust and local OpenSSH. Runs on Linux, deploys to Linux servers.
 
 ```sh
 cargo install deployraft

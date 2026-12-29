@@ -6,7 +6,7 @@ Everything in this repository and on its GitHub is in English: code, documentati
 
 ## Checks
 
-CI runs these on Linux, and clippy and the tests also on macOS:
+CI runs these on Linux:
 
 ```sh
 cargo fmt --check
@@ -47,7 +47,7 @@ Compatibility:
 
 - `deployraft APP` keeps deploying the app, and existing configuration files keep working. A change that breaks a command, option, configuration field or documented exit status is marked with `!` in the commit and described in the pull request.
 - The server needs only SSH and `/bin/sh`, and `at` for scheduling. Remote scripts use POSIX shell, not bash. A feature that needs more is optional and says what is missing before the deployment starts.
-- The tool itself runs on Linux and macOS.
+- The tool itself runs on Linux.
 
 Code:
 
@@ -66,5 +66,5 @@ Code:
 - P1: a value from the configuration or the command line runs as an extra command or SSH option, a secret is printed without `--verbose` or readable by other users, or host key verification is weakened.
 - P2: success reported for a failed or unknown deployment, a deployment run twice or started by a command that only checks, or a breaking change the description does not mention.
 - A pull request that adds or changes one of the features deployraft did not have when these rules were written, that is machine-readable output, a lock and a restriction of access: breaking its rule is P2, and a restriction of access that can be bypassed is P1.
-- P3: a missing test required above, behavior broken on macOS or with a plain `/bin/sh`, or an unneeded dependency.
+- P3: a missing test required above, behavior broken with a plain `/bin/sh`, or an unneeded dependency.
 - P4: an outdated README, help text or example configuration.
