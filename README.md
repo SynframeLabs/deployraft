@@ -91,7 +91,7 @@ deployraft --config ./deploy.toml deploy website
 | `apps` | Lists each app with its server, directory and schedule. It does not connect to the server or show the command, which may contain secrets. | No |
 | `deploy APP`, `APP` | Runs the app's command, or schedules it when the app has `at`. | Yes |
 
-If an app has the same name as a command, for example `apps`, deploy it with `deployraft deploy apps`.
+If an app has the same name as a command, for example `apps`, deploy it with `deployraft deploy apps`. In scripts, cron jobs and CI always use `deployraft deploy APP`, because a later version may add a command with the same name as your app.
 
 The exit status is zero on success and nonzero on failure, so deployraft works in scripts and CI.
 
