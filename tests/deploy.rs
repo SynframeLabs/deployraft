@@ -1,9 +1,24 @@
 //! Runs the real program with a fake `ssh`, which runs the remote script on this machine.
 
 use serde_json::Value;
+use std::env;
 use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::Duration;
+
+const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/bin");
+const FAKE_AT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/at-bin");
+
+// Everything the remote script and the fake programs use, so that at is missing unless a test
+// adds it, also on a computer that has it.
+const TOOLS: [&str; 13] = [
+    "cat", "date", "git", "grep", "mkdir", "mkfifo", "mktemp", "mv", "rm", "sed", "setsid",
+    "sleep", "tail",
+];
 
 struct Sandbox {
     root: PathBuf,
@@ -15,6 +30,17 @@ impl Sandbox {
         let _ = fs::remove_dir_all(&root);
         // The quote and the space check that the directory is passed on safely.
         fs::create_dir_all(root.join("it's an app")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::create_dir_all(root.join("tools")).unwrap();
+
+        for tool in TOOLS {
+            let path = env::split_paths(&env::var_os("PATH").unwrap())
+                .map(|directory| directory.join(tool))
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| panic!("{tool} is not installed"));
+            symlink(path, root.join("tools").join(tool)).unwrap();
+        }
+
         Sandbox { root }
     }
 
@@ -22,8 +48,26 @@ impl Sandbox {
         self.root.join("it's an app")
     }
 
-    fn deploy(&self, app: &str, options: &[&str], environment: &[(&str, &str)]) -> Output {
-        let config = self.root.join("config.toml");
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn records(&self) -> PathBuf {
+        self.home().join(".local/state/deployraft/deployments/api")
+    }
+
+    fn path(&self, fake_programs: &[&str]) -> String {
+        let tools = self.root.join("tools");
+        format!("{}:{}", fake_programs.join(":"), tools.display())
+    }
+
+    fn command(&self, app: &str, arguments: &[&str], environment: &[(&str, &str)]) -> Command {
+        // A deployment that is just starting must not read the configuration of a check.
+        let config = self.root.join(if arguments.contains(&"deploy") {
+            "deploy.toml"
+        } else {
+            "check.toml"
+        });
         fs::write(
             &config,
             format!(
@@ -33,20 +77,33 @@ impl Sandbox {
         )
         .unwrap();
 
-        Command::new(env!("CARGO_BIN_EXE_deployraft"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_deployraft"));
+        command
             .arg("--config")
             .arg(&config)
-            .args(options)
-            .args(["deploy", "api"])
-            // Only the fake programs, so that at is missing unless a test adds it.
-            .env(
-                "PATH",
-                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/bin"),
-            )
+            .args(arguments)
+            .env("PATH", self.path(&[FAKE_SSH]))
+            .env("HOME", self.home())
             .env("XDG_STATE_HOME", self.root.join("state"))
-            .envs(environment.iter().copied())
+            .envs(environment.iter().copied());
+        command
+    }
+
+    fn deploy(&self, app: &str, options: &[&str], environment: &[(&str, &str)]) -> Output {
+        self.command(app, &[options, &["deploy", "api"]].concat(), environment)
             .output()
             .unwrap()
+    }
+
+    /// Runs a command that only reads, with an app whose own command must never run.
+    fn check(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
+        self.command(&self.app(": > started"), arguments, environment)
+            .output()
+            .unwrap()
+    }
+
+    fn status(&self) -> Value {
+        json(&self.check(&["status", "api", "--json"], &[]))
     }
 
     fn app(&self, command: &str) -> String {
@@ -55,6 +112,40 @@ impl Sandbox {
             self.app_directory().display()
         )
     }
+
+    /// Starts a deployment that prints a line and waits until `finish` is called.
+    fn start_waiting(&self, options: &[&str]) -> Child {
+        let app = self.app("echo first; until [ -e finish ]; do sleep 0.1; done; echo last");
+        let child = self
+            .command(&app, &[options, &["deploy", "api"]].concat(), &[])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_until("the deployment to print", || {
+            self.status()["log_tail"] == "first"
+        });
+        child
+    }
+
+    fn finish(&self) {
+        fs::write(self.app_directory().join("finish"), "").unwrap();
+        wait_until("the deployment to end", || {
+            self.status()["result"] != "running"
+        });
+    }
+}
+
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if condition() {
+            return;
+        }
+
+        sleep(Duration::from_millis(100));
+    }
+
+    panic!("waited too long for {what}");
 }
 
 fn json(output: &Output) -> Value {
@@ -122,6 +213,8 @@ fn tells_what_happened_and_whether_a_retry_is_safe() {
         );
     }
 
+    // The last connection that was lost before the start.
+    assert_eq!(sandbox.status()["result"], "not_started");
     assert!(!sandbox.app_directory().join("started").exists());
 
     let output = sandbox.deploy(
@@ -195,31 +288,385 @@ fn reports_a_problem_found_before_the_command_starts() {
 }
 
 #[test]
-fn schedules_a_job() {
+fn schedules_a_job_that_leaves_a_record() {
     let sandbox = Sandbox::new("scheduled");
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fake/bin:",
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fake/at-bin"
-    );
-    let app = sandbox.app("make 'all'") + "at = \"02:00\"\n";
+    let path = sandbox.path(&[FAKE_SSH, FAKE_AT]);
+    let app = sandbox.app("echo 'it'\"'\"'s \\n' done") + "at = \"02:00\"\n";
+    let deploy = |at_status| {
+        let output = sandbox.deploy(
+            &app,
+            &["--json"],
+            &[("PATH", &path), ("FAKE_AT", at_status)],
+        );
+        (output.status.code(), json(&output))
+    };
+    let status = || {
+        let output = sandbox.check(&["status", "api", "--json"], &[("PATH", &path)]);
+        (output.status.code(), json(&output))
+    };
+    // As at does, the job is read from standard input.
+    let run_job = || {
+        let status = Command::new("/bin/sh")
+            .stdin(fs::File::open(sandbox.home().join("job")).unwrap())
+            .env("PATH", &path)
+            .env("HOME", sandbox.home())
+            .status()
+            .unwrap();
+        fs::remove_file(sandbox.home().join("job")).unwrap();
+        status.success()
+    };
 
-    for (at_status, exit_code, result) in [("0", 0, "scheduled"), ("1", 1, "command_failed")] {
-        let output = sandbox.deploy(&app, &["--json"], &[("PATH", path), ("FAKE_AT", at_status)]);
+    let (exit_code, report) = deploy("1");
+    assert_eq!(exit_code, Some(1), "{report}");
+    assert_eq!(report["result"], "command_failed", "{report}");
+    assert_eq!(status().1["result"], "no_record");
+
+    let (exit_code, report) = deploy("0");
+    assert_eq!(exit_code, Some(0), "{report}");
+    assert_eq!(report["result"], "scheduled", "{report}");
+    assert_eq!(report["retry_safe"], false, "{report}");
+    assert!(
+        report["log_tail"].as_str().unwrap().starts_with("-v 02:00"),
+        "{report}"
+    );
+
+    let (exit_code, report) = status();
+    assert_eq!(exit_code, Some(5), "{report}");
+    assert_eq!(report["result"], "scheduled", "{report}");
+    assert_eq!(
+        report["scheduled_for"], "Thu Dec 31 02:00:00 2099",
+        "{report}"
+    );
+
+    let shell = fs::read_to_string(sandbox.home().join("shell")).unwrap();
+    assert_eq!(shell, "/bin/sh\n");
+
+    assert!(run_job());
+    let (exit_code, report) = status();
+    assert_eq!(exit_code, Some(0), "{report}");
+    assert_eq!(report["result"], "success", "{report}");
+    assert_eq!(report["log_tail"], "it's \\n done", "{report}");
+    assert_eq!(report["scheduled_for"], Value::Null, "{report}");
+
+    // Removed from the queue.
+    deploy("0");
+    fs::remove_file(sandbox.home().join("job")).unwrap();
+    let (exit_code, report) = status();
+    assert_eq!(exit_code, Some(1), "{report}");
+    assert_eq!(report["result"], "not_started", "{report}");
+    assert_eq!(report["retry_safe"], true, "{report}");
+
+    // The log is still the one of the deployment that ran.
+    let output = sandbox.check(&["logs", "api"], &[("PATH", &path)]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "it's \\n done\n");
+
+    // The job starts while its state is being read.
+    // The record of the removed job takes the first look, the third comes after choosing the record.
+    for looks in ["1", "2", "3"] {
+        deploy("0");
+        fs::write(sandbox.home().join("start"), looks).unwrap();
+        let (exit_code, report) = status();
+        assert_eq!(exit_code, Some(0), "{report}");
+        assert_eq!(report["result"], "success", "{report}");
+        assert!(!sandbox.home().join("start").exists());
+    }
+
+    // The directory disappears before the time comes.
+    deploy("0");
+    fs::rename(sandbox.app_directory(), sandbox.root.join("moved")).unwrap();
+    assert!(run_job());
+    let (_, report) = status();
+    assert_eq!(report["result"], "not_started", "{report}");
+    assert!(
+        report["message"].as_str().unwrap().contains("directory"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_scheduled_job_that_cannot_be_relied_on_is_not_called_waiting_or_safe() {
+    let sandbox = Sandbox::new("scheduled_problems");
+    let path = sandbox.path(&[FAKE_SSH, FAKE_AT]);
+    let app = sandbox.app("true") + "at = \"02:00\"\n";
+    let status = || json(&sandbox.check(&["status", "api", "--json"], &[("PATH", &path)]));
+
+    // The connection is lost before at refuses the job.
+    let mut child = sandbox
+        .command(
+            &app,
+            &["deploy", "api"],
+            &[("PATH", &path), ("FAKE_AT", "1"), ("FAKE_AT_DELAY", "1")],
+        )
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the record of the job", || {
+        status()["result"] == "scheduled"
+    });
+    sleep(Duration::from_millis(300));
+    kill("TERM", child.id());
+    assert_eq!(child.wait().unwrap().code(), Some(4));
+    wait_until("at to refuse the job", || status()["result"] == "no_record");
+
+    // The service that runs the jobs does not work.
+    let late = [
+        ("PATH", path.as_str()),
+        ("FAKE_AT", "0"),
+        ("FAKE_AT_DATE", "Tue Dec 29 02:00:00 2020"),
+    ];
+    sandbox.deploy(&app, &[], &late);
+    let report = status();
+    assert_eq!(report["result"], "unknown", "{report}");
+    assert_eq!(report["retry_safe"], false, "{report}");
+    assert_eq!(report["started_at"], Value::Null, "{report}");
+    assert!(
+        report["message"].as_str().unwrap().contains("atd"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_deployment_survives_the_end_of_the_connection() {
+    // What happens to the program that waits, then a part of its message.
+    for (event, message) in [
+        ("INT", "The deployment is still running on the server"),
+        ("TERM", "The deployment is still running on the server"),
+        ("lost", "may still be running"),
+        ("closed", "The deployment is still running on the server"),
+    ] {
+        let sandbox = Sandbox::new(&format!("survives_{event}"));
+        let mut child = sandbox.start_waiting(if event == "closed" {
+            &["--verbose"]
+        } else {
+            &[]
+        });
+
+        match event {
+            "lost" => kill("TERM", ssh_process(child.id())),
+            "closed" => {
+                drop(child.stdout.take());
+                fs::write(sandbox.app_directory().join("finish"), "").unwrap();
+            }
+            signal => kill(signal, child.id()),
+        }
+
+        let output = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+
+        // Killed by the signal, so that Ctrl+C also ends a loop in a shell.
+        if event == "INT" {
+            assert_eq!(output.status.signal(), Some(2), "{error}");
+        } else {
+            assert_eq!(output.status.code(), Some(4), "{event}: {error}");
+        }
+
+        assert!(error.starts_with("UNKNOWN: "), "{event}: {error}");
+        assert!(
+            error.contains(message)
+                && error.contains("deploy.toml")
+                && error.contains(" status api"),
+            "{event}: {error}"
+        );
+
+        if event != "closed" {
+            assert_eq!(sandbox.status()["result"], "running", "{event}");
+        }
+
+        sandbox.finish();
+        let report = sandbox.status();
+        let logs = sandbox.check(&["logs", "api"], &[]);
+
+        assert_eq!(report["result"], "success", "{event}: {report}");
+        assert_eq!(
+            String::from_utf8_lossy(&logs.stdout),
+            "first\nlast\n",
+            "{event}"
+        );
+        assert!(!sandbox.app_directory().join("started").exists());
+    }
+}
+
+fn kill(signal: &str, process: u32) {
+    let status = Command::new("/bin/sh")
+        .args(["-c", &format!("kill -{signal} {process}")])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn ssh_process(parent: u32) -> u32 {
+    fs::read_to_string(format!("/proc/{parent}/task/{parent}/children"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn tells_how_the_last_deployment_ended() {
+    let sandbox = Sandbox::new("status");
+    let output = sandbox.check(&["status", "api", "--json"], &[]);
+
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(json(&output)["result"], "no_record");
+    assert_eq!(sandbox.check(&["logs", "api"], &[]).status.code(), Some(4));
+    // A check leaves nothing on the server.
+    assert_eq!(fs::read_dir(sandbox.home()).unwrap().count(), 0);
+
+    let git = "git init -q && git -c user.name=a -c user.email=a@example.com -c commit.gpgsign=false commit -q --allow-empty -m a";
+
+    for (command, exit_code, result, exit_status) in [
+        (format!("{git} && echo ok"), 0, "success", 0.into()),
+        ("echo ok; exit 7".into(), 1, "command_failed", 7.into()),
+        (
+            "echo ok; kill -9 $PPID".into(),
+            4,
+            "interrupted",
+            Value::Null,
+        ),
+    ] {
+        sandbox.deploy(&sandbox.app(&command), &[], &[]);
+        let output = sandbox.check(&["status", "api", "--json"], &[]);
         let report = json(&output);
 
         assert_eq!(output.status.code(), Some(exit_code), "{report}");
         assert_eq!(report["result"], result, "{report}");
         assert_eq!(report["retry_safe"], false, "{report}");
-        assert!(
-            report["log_tail"]
-                .as_str()
-                .unwrap()
-                .starts_with("-v 02:00: cd -- "),
+        assert_eq!(report["exit_status"], exit_status, "{report}");
+        assert_eq!(report["log_tail"], "ok", "{report}");
+        assert_eq!(
+            report["commit"].as_str().map(str::len),
+            (result != "interrupted").then_some(40),
             "{report}"
         );
+        // Records are ordered by whole seconds.
+        sleep(Duration::from_millis(1100));
     }
+
+    // Another process has the number of the one that ran the command, as after a restart.
+    let record = newest_record(&sandbox);
+    let process = fs::read_to_string(record.join("process")).unwrap();
+    let identity = process.split_once(' ').unwrap().1;
+    fs::write(
+        record.join("process"),
+        format!("{} {identity}", std::process::id()),
+    )
+    .unwrap();
+    assert_eq!(sandbox.status()["result"], "interrupted");
+
+    fs::write(record.join("log"), "line\n".repeat(100_000)).unwrap();
+    let mut logs = sandbox.command(&sandbox.app("true"), &["logs", "api"], &[]);
+    let mut child = logs
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let output = sandbox.check(&["status", "api"], &[]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.starts_with("INTERRUPTED: the last deployment of api"),
+        "{text}"
+    );
+    assert!(text.contains("\nStarted: 20"), "{text}");
+}
+
+fn newest_record(sandbox: &Sandbox) -> PathBuf {
+    let mut records: Vec<_> = fs::read_dir(sandbox.records())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    records.sort();
+    records.pop().unwrap()
+}
+
+#[test]
+fn a_failed_check_never_calls_a_retry_safe() {
+    let sandbox = Sandbox::new("failed_check");
+
+    for (arguments, ssh, exit_code) in [
+        (vec!["status", "api", "--json"], "refused", 3),
+        (vec!["status", "api", "--json"], "restricted", 4),
+        (vec!["status", "api", "--json", "--unknown"], "", 2),
+        (vec!["status", "unknown", "--json"], "", 2),
+        (vec!["logs", "api", "--json"], "", 2),
+    ] {
+        let output = sandbox.check(&arguments, &[("FAKE_SSH", ssh)]);
+        let report = json(&output);
+
+        assert_eq!(output.status.code(), Some(exit_code), "{report}");
+        assert_eq!(report["retry_safe"], false, "{report}");
+    }
+
+    let output = sandbox.check(&["logs", "api"], &[("FAKE_SSH", "refused")]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Connection refused"));
+}
+
+#[test]
+fn keeps_records_private_and_limits_their_number() {
+    let sandbox = Sandbox::new("records");
+    let old = |number: u32| {
+        sandbox
+            .records()
+            .join(format!("{}-1", 1_700_000_000 + number))
+    };
+
+    for number in 0..55 {
+        fs::create_dir_all(old(number)).unwrap();
+        fs::write(old(number).join("finished-0-1700000000-"), "").unwrap();
+    }
+
+    // A job that still waits is kept however old its record is.
+    fs::rename(
+        old(0).join("finished-0-1700000000-"),
+        old(0).join("scheduled"),
+    )
+    .unwrap();
+
+    let output = sandbox.deploy(&sandbox.app("umask"), &["--json"], &[]);
+    let umask = Command::new("/bin/sh")
+        .args(["-c", "umask"])
+        .output()
+        .unwrap();
+
+    // The command keeps the umask of the account.
+    assert_eq!(
+        json(&output)["log_tail"],
+        String::from_utf8_lossy(&umask.stdout).trim()
+    );
+    assert!(old(0).exists());
+    assert!(!old(5).exists());
+    assert!(old(6).exists());
+    assert_eq!(fs::read_dir(sandbox.records()).unwrap().count(), 51);
+
+    let record = newest_record(&sandbox);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&record), 0o700);
+    assert_eq!(mode(&record.join("log")), 0o600);
+}
+
+#[test]
+fn starts_nothing_without_a_place_for_the_record() {
+    let sandbox = Sandbox::new("no_place");
+    fs::write(sandbox.home().join(".local"), "").unwrap();
+    let output = sandbox.deploy(&sandbox.app(": > started"), &["--json"], &[]);
+    let report = json(&output);
+
+    assert_eq!(output.status.code(), Some(2), "{report}");
+    assert!(
+        report["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot save a record"),
+        "{report}"
+    );
+    assert!(!sandbox.app_directory().join("started").exists());
 }
 
 #[test]

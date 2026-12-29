@@ -2,12 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +18,8 @@ Usage: deployraft [OPTIONS] COMMAND
 
 Commands that only read:
   apps           List the configured applications, without connecting to a server
+  status APP     Show whether the last deployment of APP is running and how it ended
+  logs APP       Print the full log of the last deployment of APP
 
 Commands that change the server:
   deploy APP     Run or schedule the deployment of APP
@@ -25,17 +28,24 @@ Commands that change the server:
 Options:
   --config PATH  Configuration file (default: ~/.config/deployraft/config.toml)
   --verbose      Print progress, output and the full command (may expose secrets)
-  --json         Print the result as one JSON object, progress goes to standard error
+  --json         Print the result as one JSON object, progress goes to standard error.
+                 Not for logs
   --             End options and commands, the next argument is APP
   -h, --help     Show this help
 
-Exit status:
-  0  The command succeeded, or the job was scheduled
-  1  The command failed, some of its steps may have run
-  2  Nothing started, fix the arguments, configuration or setup first
-  3  Nothing started, cannot connect or log in to the server
-  4  Unknown result, check the server before running it again
-  Any other status means that deployraft was interrupted, treat it like 4
+Ctrl+C ends only the waiting, the deployment goes on. Come back to it with status and logs.
+
+Exit status of deploy, and of status for the last deployment:
+  0  The command succeeded, or deploy scheduled the job
+  1  The command failed, some of its steps may have run, or status found a job that did
+     not start
+  2  Wrong arguments, configuration or setup. deploy started nothing
+  3  Cannot connect or log in to the server. deploy started nothing
+  4  Unknown result, check it with status before running the deployment again. For status
+     also: the server has no record of a deployment
+  5  status only: the deployment is running or waits for its time
+  Any other status means that deployraft was interrupted, for example 130 after Ctrl+C.
+  Treat it like 4
 
 An absolute XDG_CONFIG_HOME overrides ~/.config.
 ";
@@ -45,6 +55,12 @@ An absolute XDG_CONFIG_HOME overrides ~/.config.
 const READY: &str = "deployraft: ready";
 const REFUSED: &str = "deployraft: refused ";
 const FINISHED: &str = "deployraft: finished ";
+const INTERRUPTED: &str = "deployraft: interrupted";
+
+// The answer to status and logs starts with lines with this prefix on standard output. The
+// last of them is LOG_START, the log follows it.
+const DETAIL: &str = "deployraft: ";
+const LOG_START: &str = "deployraft: log";
 
 const LOG_TAIL_LINES: usize = 50;
 const LOG_TAIL_BYTES: u64 = 16 * 1024;
@@ -95,6 +111,8 @@ enum Action {
     Apps,
     // Every name given, so an unknown first one can be reported before the extra ones.
     Deploy(Vec<String>),
+    Status(Vec<String>),
+    Logs(Vec<String>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -114,22 +132,44 @@ enum Outcome {
     ConfigError,
     ConnectionFailed,
     Unknown,
+    // Only in the answer to status.
+    Running,
+    Interrupted,
+    NotStarted,
+    NoRecord,
 }
 
 impl Outcome {
     fn exit_code(self) -> u8 {
         match self {
             Outcome::Success | Outcome::Scheduled => 0,
-            Outcome::CommandFailed => 1,
+            Outcome::CommandFailed | Outcome::NotStarted => 1,
             Outcome::ConfigError => 2,
             Outcome::ConnectionFailed => 3,
-            Outcome::Unknown => 4,
+            Outcome::Unknown | Outcome::Interrupted | Outcome::NoRecord => 4,
+            Outcome::Running => 5,
         }
     }
 
     /// True only when the deployment command certainly did not start.
     fn retry_safe(self) -> bool {
-        matches!(self, Outcome::ConfigError | Outcome::ConnectionFailed)
+        matches!(
+            self,
+            Outcome::ConfigError | Outcome::ConnectionFailed | Outcome::NotStarted
+        )
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Outcome::Success => "SUCCESS",
+            Outcome::Scheduled => "SCHEDULED",
+            Outcome::CommandFailed | Outcome::ConfigError | Outcome::ConnectionFailed => "FAILURE",
+            Outcome::Unknown => "UNKNOWN",
+            Outcome::Running => "RUNNING",
+            Outcome::Interrupted => "INTERRUPTED",
+            Outcome::NotStarted => "NOT STARTED",
+            Outcome::NoRecord => "NO RECORD",
+        }
     }
 }
 
@@ -140,6 +180,11 @@ struct Report {
     message: String,
     log_path: Option<String>,
     log_tail: Option<String>,
+    // Only in the answer to status.
+    #[serde(flatten)]
+    record: Option<Record>,
+    #[serde(skip)]
+    exit_code: u8,
 }
 
 impl Report {
@@ -150,6 +195,8 @@ impl Report {
             message,
             log_path: None,
             log_tail: None,
+            record: None,
+            exit_code: result.exit_code(),
         }
     }
 
@@ -158,22 +205,101 @@ impl Report {
             return print_json(self);
         }
 
-        if self.result.exit_code() == 0 {
+        if let Some(record) = &self.record {
+            return self.print_status(record, &mut io::stdout().lock());
+        }
+
+        if self.exit_code == 0 {
             return Ok(());
         }
 
         let mut stderr = io::stderr().lock();
-        writeln!(stderr, "FAILURE: {}", self.message)?;
-
-        if let Some(tail) = self.log_tail.as_ref().filter(|tail| !tail.is_empty()) {
-            writeln!(stderr, "\nLast lines of the output:\n{tail}")?;
-        }
+        writeln!(stderr, "{}: {}", self.result.label(), self.message)?;
+        self.print_tail(&mut stderr)?;
 
         if let Some(path) = &self.log_path {
             writeln!(stderr, "\nFull log: {path}")?;
         }
 
         Ok(())
+    }
+
+    fn print_status(&self, record: &Record, output: &mut impl Write) -> io::Result<()> {
+        writeln!(output, "{}: {}", self.result.label(), self.message)?;
+
+        if let Some(started) = &record.started {
+            writeln!(output, "Started: {started}")?;
+        }
+
+        if let Some(finished) = &record.finished {
+            writeln!(output, "Finished: {finished}")?;
+        }
+
+        if let Some(commit) = &record.commit {
+            writeln!(output, "Commit: {commit}")?;
+        }
+
+        if let Some(time) = &record.scheduled_for {
+            writeln!(output, "Next scheduled: {time} (server time)")?;
+        }
+
+        if matches!(self.result, Outcome::CommandFailed | Outcome::Interrupted) {
+            self.print_tail(output)?;
+        }
+
+        output.flush()
+    }
+
+    fn print_tail(&self, output: &mut impl Write) -> io::Result<()> {
+        match self.log_tail.as_deref() {
+            None | Some("") => Ok(()),
+            Some(tail) => writeln!(output, "\nLast lines of the output:\n{tail}"),
+        }
+    }
+}
+
+/// The record of a deployment, as the server describes it.
+#[derive(Default, Serialize)]
+struct Record {
+    #[serde(skip)]
+    state: String,
+    #[serde(skip)]
+    reason: String,
+    #[serde(skip)]
+    now: u64,
+    started_at: Option<u64>,
+    finished_at: Option<u64>,
+    #[serde(skip)]
+    started: Option<String>,
+    #[serde(skip)]
+    finished: Option<String>,
+    exit_status: Option<i32>,
+    commit: Option<String>,
+    scheduled_for: Option<String>,
+}
+
+impl Record {
+    /// Takes over one line of the answer. Unknown ones are skipped.
+    fn set(&mut self, name: &str, value: &str) {
+        let (number, date) = value.split_once(' ').unwrap_or((value, ""));
+
+        match name {
+            "state" => self.state = value.into(),
+            "reason" => self.reason = value.into(),
+            "now" => self.now = value.parse().unwrap_or_default(),
+            "started" => {
+                self.started_at = number.parse().ok();
+                self.started = Some(date.into());
+            }
+            "finished" => {
+                self.finished_at = number.parse().ok();
+                self.finished = Some(date.into());
+            }
+            "exit" => self.exit_status = value.parse().ok(),
+            "commit" => self.commit = Some(value.into()),
+            "scheduled" => self.scheduled_for = Some(value.into()),
+            _ => {}
+        }
     }
 }
 
@@ -340,17 +466,25 @@ fn main() -> ExitCode {
         .take_while(|arg| *arg != "--")
         .any(|arg| arg == "--json");
 
+    // A failed check says nothing about the deployment it asked for, which may be running.
+    let is_check = args.iter().any(|arg| arg == "status" || arg == "logs");
+
     let report = match run(args) {
         Ok(Some(report)) => report,
         Ok(None) => return ExitCode::SUCCESS,
         // Every error returned here happens before the deployment command can start.
-        Err(error) => Report::new(Outcome::ConfigError, error.to_string()),
+        Err(error) => {
+            let mut report = Report::new(Outcome::ConfigError, error.to_string());
+            report.retry_safe &= !is_check;
+            report
+        }
     };
 
     // The exit status still tells the result when nobody reads the output any more.
     let _ = report.print(json);
+    end_after_ctrl_c();
 
-    ExitCode::from(report.result.exit_code())
+    ExitCode::from(report.exit_code)
 }
 
 fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, String> {
@@ -387,7 +521,9 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
         } else if parse_options
             && command.is_none()
             && app_names.is_empty()
-            && (arg == "apps" || arg == "deploy")
+            && ["apps", "deploy", "status", "logs"]
+                .iter()
+                .any(|name| arg == *name)
         {
             command = Some(arg);
         } else if command.as_ref().is_some_and(|command| command == "apps") {
@@ -400,12 +536,23 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
         }
     }
 
-    let action = if command.is_some_and(|command| command == "apps") {
-        Action::Apps
-    } else if app_names.is_empty() {
+    let command = command.as_deref().and_then(OsStr::to_str);
+
+    if command != Some("apps") && app_names.is_empty() {
         return Err(format!("application name is required\n\n{HELP}"));
-    } else {
-        Action::Deploy(app_names)
+    }
+
+    let action = match command {
+        Some("apps") => Action::Apps,
+        Some("status") => Action::Status(app_names),
+        Some("logs") if json => {
+            return Err(
+                "logs prints only text. Use status --json for the result and the last lines of the log"
+                    .into(),
+            );
+        }
+        Some("logs") => Action::Logs(app_names),
+        _ => Action::Deploy(app_names),
     };
 
     Ok(Arguments {
@@ -443,11 +590,12 @@ fn run(args: Vec<OsString>) -> Result<Option<Report>, Box<dyn Error>> {
         return Ok(None);
     }
 
-    let config_path = match arguments.config_path {
-        Some(path) => path,
+    let config_path = match &arguments.config_path {
+        Some(path) => path.clone(),
         None => default_config_path()?,
     };
     let config = load_config(&config_path)?;
+    let given_path = arguments.config_path.as_deref();
 
     match arguments.action {
         Action::Help => Ok(None),
@@ -461,8 +609,13 @@ fn run(args: Vec<OsString>) -> Result<Option<Report>, Box<dyn Error>> {
             Ok(None)
         }
         Action::Deploy(app_names) => {
-            run_deployment(&app_names, &config, arguments.verbose, arguments.json).map(Some)
+            let target = find_target(&config, given_path, &app_names)?;
+            run_deployment(&target, arguments.verbose, arguments.json).map(Some)
         }
+        Action::Status(app_names) => {
+            show_status(&find_target(&config, given_path, &app_names)?).map(Some)
+        }
+        Action::Logs(app_names) => print_logs(&find_target(&config, given_path, &app_names)?),
     }
 }
 
@@ -525,6 +678,35 @@ fn list_apps(config: &Config, config_path: &Path, output: &mut impl Write) -> io
     Ok(())
 }
 
+struct Target<'a> {
+    // Only when it was given with --config.
+    config_path: Option<&'a Path>,
+    app_name: &'a str,
+    app: &'a App,
+    server: &'a Server,
+}
+
+fn find_target<'a>(
+    config: &'a Config,
+    config_path: Option<&'a Path>,
+    app_names: &'a [String],
+) -> Result<Target<'a>, String> {
+    let (app_name, app) = find_app(config, app_names)?;
+    let server = config
+        .servers
+        .get(&app.server)
+        .ok_or_else(|| format!("unknown server: {:?}", app.server))?;
+
+    validate(server, app)?;
+
+    Ok(Target {
+        config_path,
+        app_name,
+        app,
+        server,
+    })
+}
+
 fn find_app<'a>(config: &'a Config, app_names: &'a [String]) -> Result<(&'a str, &'a App), String> {
     let app_name = app_names.first().ok_or("application name is required")?;
     let app = config.apps.get(app_name).ok_or_else(|| {
@@ -536,7 +718,7 @@ fn find_app<'a>(config: &'a Config, app_names: &'a [String]) -> Result<(&'a str,
         };
 
         format!(
-            "unknown application or command {app_name:?}. {available}. Available commands: apps, deploy"
+            "unknown application or command {app_name:?}. {available}. Available commands: apps, deploy, status, logs"
         )
     })?;
 
@@ -547,33 +729,20 @@ fn find_app<'a>(config: &'a Config, app_names: &'a [String]) -> Result<(&'a str,
     Ok((app_name, app))
 }
 
-fn run_deployment(
-    app_names: &[String],
-    config: &Config,
-    verbose: bool,
-    json: bool,
-) -> Result<Report, Box<dyn Error>> {
-    let (app_name, app) = find_app(config, app_names)?;
-    let server = config
-        .servers
-        .get(&app.server)
-        .ok_or_else(|| format!("unknown server: {:?}", app.server))?;
-
-    validate(server, app)?;
-
+fn run_deployment(target: &Target, verbose: bool, json: bool) -> Result<Report, Box<dyn Error>> {
     let progress = match (verbose, json) {
         (false, _) => Progress::Hidden,
         (true, false) => Progress::Stdout,
         (true, true) => Progress::Stderr,
     };
-    let log = create_log(app_name, progress)?;
+    let log = create_log(target.app_name, progress)?;
     let mut output_start = None;
-    let result = write_header(app_name, server, app, &log)
+    let result = write_header(target, &log)
         .and_then(|()| log.len())
         .map_err(|error| format!("cannot write the output or the log: {error}").into())
         .and_then(|start| {
             output_start = Some(start);
-            deploy(server, app, &log)
+            deploy(target, &log)
         });
     let (outcome, message) = result.unwrap_or_else(|error| {
         (
@@ -589,8 +758,11 @@ fn run_deployment(
         report.log_tail = output_start.and_then(|start| log.tail(start).ok());
     }
 
-    // The result is known by now, a problem with the log must not hide it.
-    if let Err(error) = write_footer(&report, &log) {
+    // The result is known by now, a problem with the log must not hide it. A closed output is
+    // not one, the file is written first.
+    if let Err(error) = write_footer(&report, &log)
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
         report
             .message
             .push_str(&format!(". The log is incomplete: {error}"));
@@ -599,12 +771,14 @@ fn run_deployment(
     Ok(report)
 }
 
-fn write_header(
-    app_name: &str,
-    server: &Server,
-    app: &App,
-    mut output: &LogOutput,
-) -> io::Result<()> {
+fn write_header(target: &Target, mut output: &LogOutput) -> io::Result<()> {
+    let Target {
+        app_name,
+        app,
+        server,
+        ..
+    } = target;
+
     writeln!(output, "Log: {}", output.path.display())?;
     writeln!(output, "Started: {} (Unix seconds)", unix_seconds()?)?;
     writeln!(output, "Application: {app_name}")?;
@@ -648,23 +822,22 @@ fn write_header(
 }
 
 fn write_footer(report: &Report, mut output: &LogOutput) -> io::Result<()> {
-    let label = match report.result {
-        Outcome::Success => "SUCCESS",
-        Outcome::Scheduled => "SCHEDULED",
-        _ => "FAILURE",
-    };
     let mut last_byte = *b"\n";
 
     if let Some(last) = output.len()?.checked_sub(1) {
         output.file.read_exact_at(&mut last_byte, last)?;
     }
 
-    if last_byte != *b"\n" {
-        writeln!(output)?;
-    }
+    let separator = if last_byte == *b"\n" { "" } else { "\n" };
+    let footer = format!(
+        "{separator}{}: {}\nFinished: {} (Unix seconds)\n",
+        report.result.label(),
+        report.message,
+        unix_seconds()?
+    );
 
-    writeln!(output, "{label}: {}", report.message)?;
-    writeln!(output, "Finished: {} (Unix seconds)", unix_seconds()?)?;
+    // In one piece, because the log has to end with the result also when nobody reads the output.
+    output.write_all(footer.as_bytes())?;
     output.flush()
 }
 
@@ -751,58 +924,105 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-/// Builds the script that waits for a line on standard input before it starts the command.
+/// Builds the command for the server from `remote.sh`.
 ///
+/// For a deployment the script waits for a line on standard input before it starts the command.
 /// Without that line nothing starts, so a connection lost earlier is safe to retry.
 /// A one-way message from the server could get lost after the command has already started.
-fn remote_script(app: &App) -> String {
-    let directory = shell_quote(&app.directory);
-    let command = shell_quote(&app.command);
-    let refuse = |reason: &str| format!("{{ echo '{REFUSED}{reason}' >&2; exit 1; }}");
-    // Read from standard input, because older dash and BusyBox ignore -n together with -c and run
-    // the command. The shell's own message is hidden, because bash quotes the command, which may
-    // contain secrets.
-    let check_syntax = format!(
-        "printf '%s\\n' {command} | /bin/sh -n 2>/dev/null || {}",
-        refuse("syntax")
+fn remote_command(action: &str, app_name: &str, app: &App) -> String {
+    // Only a deployment needs the command, which may contain secrets.
+    let (directory, command, at) = match action {
+        "deploy" => (
+            app.directory.as_str(),
+            app.command.as_str(),
+            app.at.as_deref().unwrap_or_default(),
+        ),
+        _ => ("", "", ""),
+    };
+    let values = [
+        ("action", action),
+        ("app", &record_name(app_name)),
+        ("directory", directory),
+        ("command", command),
+        ("at", at),
+    ];
+    let mut script: String = values
+        .iter()
+        .map(|(name, value)| format!("dr_{name}={}\n", shell_quote(value)))
+        .collect();
+
+    for line in include_str!("remote.sh").lines() {
+        if !line.trim_start().starts_with('#') {
+            script.push_str(line);
+            script.push('\n');
+        }
+    }
+
+    // Sent as one line and without the characters that a login shell can change inside single
+    // quotes: the csh family does not accept line breaks and replaces !, fish joins \\.
+    let mut line = String::new();
+
+    for ch in script.chars() {
+        match ch {
+            '\\' => line.push_str("\\0134"),
+            '\n' => line.push_str("\\n"),
+            '!' => line.push_str("\\0041"),
+            _ => line.push(ch),
+        }
+    }
+
+    let start = format!(
+        "dr_pending=; dr_script=$(printf %b {}); eval \"$dr_script\"",
+        shell_quote(&line)
     );
 
-    let (check, run) = match &app.at {
-        None => (
-            format!("cd -- {directory} || {}", refuse("directory")),
-            format!("/bin/sh -c {command} </dev/null 2>&1"),
-        ),
-        Some(at) => {
-            let job = format!("cd -- {directory} && exec /bin/sh -c {command}");
+    format!("/bin/sh -c {}", shell_quote(&start))
+}
 
-            (
-                format!(
-                    "command -v at >/dev/null || {}; (cd -- {directory}) || {}",
-                    refuse("at"),
-                    refuse("directory")
-                ),
-                format!(
-                    "printf '%s\\n' {} | at -v {} 2>&1",
-                    shell_quote(&job),
-                    shell_quote(at)
-                ),
-            )
+/// The name of the directory with the records, different for every app.
+fn record_name(app_name: &str) -> String {
+    app_name
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => char::from(byte).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// The command to show in a message, ready to be copied.
+fn command_hint(command: &str, target: &Target) -> String {
+    let quote = |value: &str| {
+        let is_simple = value
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'));
+
+        if is_simple {
+            value.into()
+        } else {
+            shell_quote(value)
         }
     };
+    let config = target.config_path.map_or_else(String::new, |path| {
+        format!("--config {} ", quote(&path.to_string_lossy()))
+    });
+    let separator = if target.app_name.starts_with('-') {
+        "-- "
+    } else {
+        ""
+    };
 
-    // Kept on one line, because not every login shell accepts line breaks inside quotes.
-    // The group hides what the waiting shell says itself: older bash prints the whole command,
-    // which may contain secrets, when a signal kills it.
     format!(
-        "{check}; {check_syntax}; echo '{READY}' >&2; read -r start || exit 1; {{ {run}; }} 2>/dev/null; echo \"{FINISHED}$?\" >&2"
+        "deployraft {config}{command} {separator}{}",
+        quote(target.app_name)
     )
 }
 
-#[derive(Debug, PartialEq)]
 enum Stage {
     NotStarted,
     Refused(String),
     Started,
+    Interrupted,
     Finished(i32),
 }
 
@@ -861,6 +1081,11 @@ fn follow(
                     continue;
                 }
 
+                if text.ends_with(INTERRUPTED) {
+                    stage = Stage::Interrupted;
+                    continue;
+                }
+
                 // Keep reading after a failed write, the result is still to come.
                 let _ = output.write_all(&line);
             }
@@ -868,45 +1093,120 @@ fn follow(
     }
 }
 
-/// Runs the deployment. An error means that the command did not start.
-fn deploy(
-    server: &Server,
-    app: &App,
-    output: &LogOutput,
-) -> Result<(Outcome, String), Box<dyn Error>> {
-    let has_terminal = fs::OpenOptions::new()
+// Set when the user or a time limit ends the waiting, or when the output cannot be written.
+static STOPPED_WAITING: AtomicBool = AtomicBool::new(false);
+static SSH_PROCESS: AtomicI32 = AtomicI32::new(0);
+
+static CTRL_C: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(signal: libc::c_int) {
+    if signal == libc::SIGINT {
+        CTRL_C.store(true, Ordering::SeqCst);
+        // Pressed again, it ends the program at once, for example when nobody reads the output.
+        // SAFETY: signal may be called in a signal handler.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+    }
+
+    stop_waiting();
+}
+
+/// Ends the program by the signal after Ctrl+C. A shell stops its loop or script only then,
+/// otherwise it would go on to the next deployment.
+fn end_after_ctrl_c() {
+    if CTRL_C.load(Ordering::SeqCst) {
+        // SAFETY: raise takes no pointers, and the handler has restored the default action.
+        unsafe { libc::raise(libc::SIGINT) };
+    }
+}
+
+/// Ends the connection. The deployment goes on without it.
+fn stop_waiting() {
+    STOPPED_WAITING.store(true, Ordering::SeqCst);
+    let process = SSH_PROCESS.load(Ordering::SeqCst);
+
+    if process > 0 {
+        // SAFETY: kill takes no pointers and may be called in a signal handler. The process
+        // is a child that has not been waited for, so the number still belongs to it.
+        // SIGTERM lets ssh restore the terminal when it is asking for a password.
+        unsafe { libc::kill(process, libc::SIGTERM) };
+    }
+}
+
+/// Makes Ctrl+C, a closed terminal and a time limit end only the waiting, with a report.
+fn handle_signals() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only uses atomic variables, kill and signal, which are safe there.
+        unsafe {
+            let handler = handle_signal as extern "C" fn(libc::c_int);
+
+            // Stays ignored when it was, for example under nohup.
+            if libc::signal(signal, handler as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
+fn has_terminal() -> bool {
+    fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .is_ok();
-    let mut ssh = ssh_command(server, has_terminal);
+        .is_ok()
+}
+
+fn cannot_start_ssh(error: &io::Error) -> String {
+    format!("cannot start ssh: {error}. Check that OpenSSH is installed and on PATH")
+}
+
+/// Runs the deployment. An error means that the command did not start.
+fn deploy(target: &Target, output: &LogOutput) -> Result<(Outcome, String), Box<dyn Error>> {
+    let has_terminal = has_terminal();
+    let mut ssh = ssh_command(target.server, has_terminal);
     let stdout = match output.progress {
         Progress::Hidden => Stdio::from(output.file.try_clone()?),
         _ => Stdio::piped(),
     };
+
+    handle_signals();
+
     let mut child = ssh
         .arg("--")
-        .arg(&server.host)
-        .arg(format!("/bin/sh -c {}", shell_quote(&remote_script(app))))
+        .arg(&target.server.host)
+        .arg(remote_command("deploy", target.app_name, target.app))
         .stdin(Stdio::piped())
         .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| {
-            format!("cannot start ssh: {error}. Check that OpenSSH is installed and on PATH")
-        })?;
+        .map_err(|error| cannot_start_ssh(&error))?;
     let remote_input = child.stdin.take().ok_or("cannot write to ssh")?;
     let messages = child.stderr.take().ok_or("cannot read from ssh")?;
     let command_output = child.stdout.take();
 
+    SSH_PROCESS.store(child.id().cast_signed(), Ordering::SeqCst);
+
+    if STOPPED_WAITING.load(Ordering::SeqCst) {
+        stop_waiting();
+    }
+
     let followed = thread::scope(|scope| {
         if let Some(mut command_output) = command_output {
-            // A failed write closes the pipe, which can stop the command when it prints more.
-            scope.spawn(move || io::copy(&mut command_output, &mut &*output));
+            scope.spawn(move || {
+                // shortcut: while the reader of a verbose output is stopped, a time limit does not
+                // end the waiting, only a second Ctrl+C does, write without blocking when agents
+                // or CI run into it.
+                // An error means that nobody reads the output any more, as after Ctrl+C.
+                if io::copy(&mut command_output, &mut &*output).is_err() {
+                    stop_waiting();
+                }
+            });
         }
 
         follow(BufReader::new(messages), remote_input, output)
     });
+
+    SSH_PROCESS.store(0, Ordering::SeqCst);
+
     let status = child.wait();
     let (stage, connection_messages) =
         followed.map_err(|error| format!("cannot write the output or the log: {error}"))?;
@@ -914,10 +1214,260 @@ fn deploy(
     Ok(interpret(
         &stage,
         &status,
-        server,
-        app,
-        &connection_hint(&connection_messages, server, has_terminal),
+        target,
+        STOPPED_WAITING.load(Ordering::SeqCst),
+        &connection_hint(&connection_messages, target.server, has_terminal),
     ))
+}
+
+fn show_status(target: &Target) -> Result<Report, Box<dyn Error>> {
+    let mut log = Vec::new();
+
+    let mut record = match read_record("status", target, |_, answer| answer.read_to_end(&mut log))?
+    {
+        Ok(record) => record,
+        Err(report) => return Ok(report),
+    };
+
+    let (outcome, message) = describe(&record, target);
+    let mut report = Report::new(outcome, message);
+
+    // For deploy it means that the job was accepted, here that there is no result yet.
+    if outcome == Outcome::Scheduled {
+        report.exit_code = Outcome::Running.exit_code();
+    }
+
+    // Until a deployment starts, its record has only the time when it was requested.
+    if matches!(
+        record.state.as_str(),
+        "scheduled" | "overdue" | "not-started"
+    ) {
+        record.started_at = None;
+        record.started = None;
+    }
+
+    report.log_tail = Some(last_lines(&log, log.len() as u64 >= LOG_TAIL_BYTES));
+    report.record = Some(record);
+
+    Ok(report)
+}
+
+fn print_logs(target: &Target) -> Result<Option<Report>, Box<dyn Error>> {
+    let app_name = target.app_name;
+
+    let mut is_closed = false;
+
+    let result = read_record("logs", target, |record, answer| {
+        if let Some(started) = &record.started {
+            let (outcome, _) = describe(record, target);
+
+            // On standard error, so that standard output contains only the log.
+            writeln!(
+                io::stderr(),
+                "Deployment of {app_name} started {started}: {}\n",
+                outcome.label()
+            )?;
+        }
+
+        match io::copy(answer, &mut io::stdout()) {
+            // Whoever reads the log has seen enough, for example head.
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                is_closed = true;
+                Ok(0)
+            }
+            result => result.map(|length| length as usize),
+        }
+    })?;
+
+    if is_closed {
+        return Ok(None);
+    }
+
+    Ok(match result {
+        Ok(record) if record.state == "none" => Some(Report::new(
+            Outcome::NoRecord,
+            format!("the server has no log of a deployment of {app_name}"),
+        )),
+        Ok(_) => None,
+        Err(report) => Some(report),
+    })
+}
+
+/// Asks the server about the last deployment, which never changes anything there.
+/// `read_log` gets the rest of the answer, the log.
+fn read_record(
+    action: &str,
+    target: &Target,
+    read_log: impl FnOnce(&Record, &mut dyn Read) -> io::Result<usize>,
+) -> Result<Result<Record, Report>, Box<dyn Error>> {
+    let server = target.server;
+    let has_terminal = has_terminal();
+    let mut child = ssh_command(server, has_terminal)
+        .arg("--")
+        .arg(&server.host)
+        .arg(remote_command(action, target.app_name, target.app))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| cannot_start_ssh(&error))?;
+    let mut answer = BufReader::new(child.stdout.take().ok_or("cannot read from ssh")?);
+    let mut ssh_messages = child.stderr.take().ok_or("cannot read from ssh")?;
+    let mut messages = Vec::new();
+
+    let record = thread::scope(|scope| {
+        scope.spawn(|| ssh_messages.read_to_end(&mut messages));
+
+        let record = read_details(&mut answer)?;
+
+        if let Some(record) = &record {
+            read_log(record, &mut answer)?;
+        }
+
+        // Closes the output, so that ssh cannot wait for someone to read it.
+        drop(answer);
+        Ok::<_, io::Error>(record)
+    })
+    .map_err(|error| format!("cannot write the log: {error}"))?;
+
+    let status = child.wait()?;
+    let messages = String::from_utf8_lossy(&messages);
+
+    if let (Some(record), true) = (record, status.success()) {
+        return Ok(Ok(record));
+    }
+
+    let (outcome, message) = if status.code() == Some(255) {
+        (
+            Outcome::ConnectionFailed,
+            format!(
+                "cannot connect or log in to {}@{}:{}, or the connection was lost. The state of the deployment is not known{}",
+                server.user,
+                server.host,
+                server.port,
+                connection_hint(&messages, server, has_terminal)
+            ),
+        )
+    } else {
+        (
+            Outcome::Unknown,
+            format!(
+                "the server did not answer the question about the deployment (ssh {status}). The account may be restricted to another command"
+            ),
+        )
+    };
+    let mut report = Report::new(outcome, message);
+    // The deployment it asked for may be running.
+    report.retry_safe = false;
+    report.log_tail = Some(last_lines(messages.as_bytes(), false));
+
+    Ok(Err(report))
+}
+
+/// Reads the answer up to the log. Returns nothing when it ends before the log.
+fn read_details(answer: &mut impl BufRead) -> io::Result<Option<Record>> {
+    let mut record = Record::default();
+    let mut line = Vec::new();
+
+    while answer.read_until(b'\n', &mut line)? > 0 {
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end();
+
+        // The login shell may print its own text first, without a line break.
+        if text.ends_with(LOG_START) {
+            return Ok(Some(record));
+        }
+
+        if let Some((name, value)) = text
+            .rsplit_once(DETAIL)
+            .and_then(|(_, detail)| detail.split_once(' '))
+        {
+            record.set(name, value);
+        }
+
+        line.clear();
+    }
+
+    Ok(None)
+}
+
+fn describe(record: &Record, target: &Target) -> (Outcome, String) {
+    let app_name = target.app_name;
+    let directory = &target.app.directory;
+    let logs = command_hint("logs", target);
+    let ago = record
+        .finished_at
+        .or(record.started_at)
+        .map(|time| time_ago(record.now.saturating_sub(time)))
+        .unwrap_or_default();
+
+    match (record.state.as_str(), record.exit_status) {
+        ("finished", Some(0)) => (
+            Outcome::Success,
+            format!("the last deployment of {app_name} succeeded {ago}"),
+        ),
+        ("finished", Some(status)) => (
+            Outcome::CommandFailed,
+            format!(
+                "the last deployment of {app_name} failed {ago}, its command ended with exit status {status}. Some of its steps may have run, check the full log before running it again: {logs}"
+            ),
+        ),
+        ("running", _) => (
+            Outcome::Running,
+            format!("the deployment of {app_name} is still running, it started {ago}"),
+        ),
+        ("interrupted", _) => (
+            Outcome::Interrupted,
+            format!(
+                "the last deployment of {app_name}, started {ago}, stopped before it saved a result, for example because the server restarted or ends processes after a logout. Some of its steps may have run. Check the server and the full log before running it again: {logs}"
+            ),
+        ),
+        ("scheduled", _) => (
+            Outcome::Scheduled,
+            format!("the deployment of {app_name} waits for its time"),
+        ),
+        // Not safe to schedule again, because the job starts late when the service is back.
+        ("overdue", _) => (
+            Outcome::Unknown,
+            format!(
+                "the deployment of {app_name} was to start at {} (server time), but it did not. Check on the server that the at service, atd, is running. The job can still start late, remove it with atrm before scheduling another one",
+                record.reason
+            ),
+        ),
+        ("not-started", _) => (
+            Outcome::NotStarted,
+            match record.reason.as_str() {
+                "directory" => format!(
+                    "the scheduled deployment of {app_name} did not start {ago}, because the directory {directory} could not be opened"
+                ),
+                "queue" => format!(
+                    "the deployment of {app_name} scheduled {ago} did not start, because its job is no longer in the at queue of the server"
+                ),
+                _ => format!(
+                    "the last deployment of {app_name} did not start {ago}, because the connection was lost before it"
+                ),
+            },
+        ),
+        ("none", _) => (
+            Outcome::NoRecord,
+            format!(
+                "the server has no record of a deployment of {app_name}. Deployments run without deployraft or with an older version of it leave none, the next one will leave a record"
+            ),
+        ),
+        _ => (
+            Outcome::Unknown,
+            "the server gave an answer that this version of deployraft does not understand".into(),
+        ),
+    }
+}
+
+fn time_ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s ago"),
+        60..3600 => format!("{} min ago", seconds / 60),
+        3600..172_800 => format!("{} h ago", seconds / 3600),
+        _ => format!("{} days ago", seconds / 86400),
+    }
 }
 
 fn connection_hint(messages: &str, server: &Server, has_terminal: bool) -> String {
@@ -938,10 +1488,12 @@ fn connection_hint(messages: &str, server: &Server, has_terminal: bool) -> Strin
 fn interpret(
     stage: &Stage,
     status: &io::Result<ExitStatus>,
-    server: &Server,
-    app: &App,
+    target: &Target,
+    stopped_waiting: bool,
     connection_hint: &str,
 ) -> (Outcome, String) {
+    let Target { app, server, .. } = target;
+    let check_status = command_hint("status", target);
     let ssh_failed = status
         .as_ref()
         .is_ok_and(|status| matches!(status.code(), None | Some(255)));
@@ -954,7 +1506,7 @@ fn interpret(
         (Stage::Finished(0), None) => (Outcome::Success, "command completed".into()),
         (Stage::Finished(0), Some(_)) => (
             Outcome::Scheduled,
-            "job accepted. Future command output and failures are not monitored".into(),
+            format!("job accepted. Check its result later with: {check_status}"),
         ),
         (Stage::Finished(code), None) => (
             Outcome::CommandFailed,
@@ -977,12 +1529,28 @@ fn interpret(
             "the configured command has a syntax error, check its quotes and brackets. Nothing was started"
                 .into(),
         ),
+        (Stage::Refused(reason), _) if reason == "system" => (
+            Outcome::ConfigError,
+            "the server has no /proc. deployraft deploys only to Linux servers. Nothing was started"
+                .into(),
+        ),
+        (Stage::Refused(reason), _) if reason == "record" => (
+            Outcome::ConfigError,
+            format!(
+                "cannot save a record of the deployment in the home directory of {} on the server. Check its permissions and the free disk space. Nothing was started",
+                server.user
+            ),
+        ),
         (Stage::Refused(_), _) => (
             Outcome::ConfigError,
             format!(
                 "cannot open the directory {} on the server. Nothing was started",
                 app.directory
             ),
+        ),
+        (Stage::NotStarted, _) if stopped_waiting => (
+            Outcome::ConnectionFailed,
+            "interrupted before the server was ready. The command was not started".into(),
         ),
         // shortcut: does not tell a lost connection to an account with a forced command from a
         // refused login, recognize a finished login when such accounts have to be supported.
@@ -999,16 +1567,28 @@ fn interpret(
                 "the server closed the session without confirming the start of the command (ssh {ssh_status}). The account may be restricted to another command. Check the server before running it again"
             ),
         ),
-        (Stage::Started, None) => (
+        (Stage::Interrupted, _) => (
             Outcome::Unknown,
             format!(
-                "the connection ended before the result was known (ssh {ssh_status}). The command may still be running or may have finished. Check the server before running it again"
+                "the deployment stopped on the server before it saved a result. Some of its steps may have run. Check the server before running it again. Its record: {check_status}"
             ),
         ),
         (Stage::Started, Some(_)) => (
             Outcome::Unknown,
             format!(
-                "the connection ended before the result was known (ssh {ssh_status}). The job may already be queued. Check atq on the server before running it again"
+                "the connection ended before the server confirmed the job. It may already be scheduled. Check it with: {check_status}"
+            ),
+        ),
+        (Stage::Started, None) if stopped_waiting => (
+            Outcome::Unknown,
+            format!(
+                "stopped waiting for the result. The deployment is still running on the server. Check it with: {check_status}"
+            ),
+        ),
+        (Stage::Started, None) => (
+            Outcome::Unknown,
+            format!(
+                "the connection ended before the result was known (ssh {ssh_status}). The deployment does not need it and may still be running. Check it with: {check_status}"
             ),
         ),
     }
@@ -1103,6 +1683,16 @@ mod tests {
             (vec!["my 'app'; $(id)"], deploy("my 'app'; $(id)")),
             (vec!["apps"], Action::Apps),
             (vec!["deploy", "apps"], deploy("apps")),
+            (vec!["status", "api"], Action::Status(vec!["api".into()])),
+            (
+                vec!["logs", "--", "-api"],
+                Action::Logs(vec!["-api".into()]),
+            ),
+            (vec!["deploy", "status"], deploy("status")),
+            (
+                vec!["status", "status"],
+                Action::Status(vec!["status".into()]),
+            ),
             (vec!["--", "apps"], deploy("apps")),
             (vec!["deploy", "deploy"], deploy("deploy")),
             (vec!["apps", "--help"], Action::Help),
@@ -1134,6 +1724,8 @@ mod tests {
         for (args, expected) in [
             (vec![], "application name is required"),
             (vec!["deploy"], "application name is required"),
+            (vec!["status"], "application name is required"),
+            (vec!["logs", "api", "--json"], "logs prints only text"),
             (vec!["apps", "api"], "apps takes no arguments"),
             (vec!["apps", "--", "api"], "apps takes no arguments"),
             (vec!["apps", "--jsn"], "unknown option: --jsn"),
@@ -1204,7 +1796,6 @@ mod tests {
     // can be checked.
     #[test]
     fn keeps_the_protections_that_depend_on_the_environment() {
-        let mut app = config().apps.remove("api").unwrap();
         let server = Server {
             host: "example.com".into(),
             port: 22,
@@ -1213,14 +1804,18 @@ mod tests {
             identity_file: None,
         };
 
-        for at in [app.at.take(), None] {
-            app.at = at;
-            let script = remote_script(&app);
-            // Older bash prints the text of a killed command.
-            assert!(script.contains("2>&1; } 2>/dev/null;"), "{script}");
-            // Older dash and BusyBox run the command instead of checking it.
-            assert!(!script.contains("-n -c"), "{script}");
-        }
+        let app = config().apps.remove("api").unwrap();
+        let command = remote_command("deploy", "api", &app);
+        // Older bash prints the text of a killed command.
+        assert!(command.contains("3<&-; } 2>/dev/null"), "{command}");
+        // Older dash and BusyBox run the command instead of checking it.
+        assert!(!command.contains("-n -c"), "{command}");
+        // The csh family does not accept line breaks inside quotes and replaces ! there, and
+        // fish joins two backslashes.
+        assert!(!command.contains(['\n', '!']), "{command}");
+        assert!(!command.contains("\\\\"), "{command}");
+        // A check needs no command, which may contain secrets.
+        assert!(!remote_command("status", "api", &app).contains("SECRET"));
 
         let asks_in_a_window = |has_terminal| {
             !ssh_command(&server, has_terminal)
@@ -1235,6 +1830,37 @@ mod tests {
         let denied = "deploy@example.com: Permission denied (publickey).";
         assert!(connection_hint(denied, &server, false).contains("ssh-agent"));
         assert_eq!(connection_hint(denied, &server, true), "");
+    }
+
+    #[test]
+    fn keeps_app_names_apart_and_ready_to_copy() {
+        assert_eq!(record_name("My-app_1"), "My-app_1");
+        assert_eq!(record_name("../a b"), "%2E%2E%2Fa%20b");
+
+        let config: Config = toml::from_str(
+            r#"
+            [servers.test]
+            host = "example.com"
+            user = "deploy"
+            auth = "key"
+            [apps]
+            api = { server = "test", directory = "/srv/api", command = "make" }
+            "-a b" = { server = "test", directory = "/srv/api", command = "make" }
+            "#,
+        )
+        .unwrap();
+        let hint = |app_name: &str, config_path: Option<&str>| {
+            let names = [app_name.to_string()];
+            let target = find_target(&config, config_path.map(Path::new), &names).unwrap();
+            command_hint("status", &target)
+        };
+
+        assert_eq!(hint("api", None), "deployraft status api");
+        assert_eq!(hint("-a b", None), "deployraft status -- '-a b'");
+        assert_eq!(
+            hint("api", Some("./my config.toml")),
+            "deployraft --config './my config.toml' status api"
+        );
     }
 
     #[test]

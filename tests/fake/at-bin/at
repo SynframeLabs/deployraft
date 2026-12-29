@@ -1,4 +1,9 @@
 #!/bin/sh
-read -r job
-echo "$*: $job"
+# Keeps the job in $HOME, where a test can run it.
+[ -z "$FAKE_AT_DELAY" ] || sleep "$FAKE_AT_DELAY"
+echo "$*"
+cat >"$HOME/job"
+# Red Hat runs the job in this shell.
+echo "$SHELL" >"$HOME/shell"
+[ "$FAKE_AT" = 0 ] && echo "job 5 at ${FAKE_AT_DATE:-Thu Dec 31 02:00:00 2099}"
 exit "$FAKE_AT"

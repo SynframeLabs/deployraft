@@ -3,12 +3,15 @@
 Run a deployment command on a server with one word. Describe your servers and apps once in a TOML file, then `deployraft website` connects over SSH, changes to the app's directory and runs its command, now or at a scheduled time.
 
 ```text
-$ deployraft apps           # list the configured apps, nothing is run
-$ deployraft website        # pull and rebuild the site now
-$ deployraft api-nightly    # queue the API deploy for 02:00 server time
+$ deployraft apps             # list the configured apps, nothing is run
+$ deployraft website          # pull and rebuild the site now
+$ deployraft status website   # is it still running, how did it end
+$ deployraft api-nightly      # queue the API deploy for 02:00 server time
 ```
 
-No agent on the server: it only needs SSH, `/bin/sh` and, for scheduling, `at`.
+A deployment goes on when the connection is lost, and its result and log wait for you on the server.
+
+No agent on the server: it only needs SSH, `/bin/sh`, a home directory the account can write to and, for scheduling, `at`.
 
 ## Installation
 
@@ -85,6 +88,8 @@ deployraft apps                     # list the configured apps
 deployraft deploy website           # run quietly, details go to the log
 deployraft website                  # short form of the line above
 deployraft --verbose deploy website # also print progress and remote output
+deployraft status website           # show whether it is running and how it ended
+deployraft logs website             # print the full log of the last deployment
 deployraft deploy website --json    # print the result as JSON
 deployraft --config ./deploy.toml deploy website
 ```
@@ -92,32 +97,62 @@ deployraft --config ./deploy.toml deploy website
 | Command | What it does | Changes the server |
 | --- | --- | --- |
 | `apps` | Lists each app with its server, directory and schedule. It does not connect to the server or show the command, which may contain secrets. | No |
+| `status APP` | Shows the last deployment: whether it is running, its result, start, end and commit. | No |
+| `logs APP` | Prints the full log of the last deployment that started, also while it is running. | No |
 | `deploy APP`, `APP` | Runs the app's command, or schedules it when the app has `at`. | Yes |
 
-If an app has the same name as a command, for example `apps`, deploy it with `deployraft deploy apps`. In scripts, cron jobs and CI always use `deployraft deploy APP`, because a later version may add a command with the same name as your app.
+If an app has the same name as a command, for example `status`, deploy it with `deployraft deploy status`. In scripts, cron jobs and CI always use `deployraft deploy APP`, because a later version may add a command with the same name as your app.
 
 When a deployment fails, deployraft prints the reason, the last lines of the output and the path of the full log. In CI these lines end up in the job's log, so keep secrets out of the output of your commands.
 
-The exit status tells scripts and CI what happened:
+The exit status tells scripts and CI what happened. `status` uses the same numbers for the last deployment:
 
 | Exit status | Meaning | Is it safe to run it again? |
 | --- | --- | --- |
-| `0` | The command succeeded, or the job was scheduled. | It would run or schedule it again. |
-| `1` | The command failed, or `at` did not accept the job. | Check the output first, some steps may have run. |
-| `2` | Nothing started: wrong arguments or configuration, a syntax error in the command, no such directory or no `at` on the server, or a local problem, for example with the log. | Yes, after fixing the problem. |
-| `3` | Nothing started: deployraft could not connect or log in. | Yes. |
-| `4` | Unknown: the connection ended before the result was known. | Not before checking the server, the command may still be running. |
+| `0` | The command succeeded, or `deploy` scheduled the job. | It would run or schedule it again. |
+| `1` | The command failed, `at` did not accept the job, or `status` found a deployment that did not start. | Check the output first, some steps may have run. |
+| `2` | Wrong arguments or configuration, a syntax error in the command, no such directory, no `at` or no place for the record on the server, or a local problem, for example with the log. `deploy` started nothing. | After `deploy` yes, when the problem is fixed. |
+| `3` | deployraft could not connect or log in, or was stopped before that. `deploy` started nothing. | After `deploy` yes. |
+| `4` | Unknown: deployraft stopped waiting, the deployment was interrupted on the server or a scheduled job is late. For `status` also: the server has no record of a deployment. | Not before checking `deployraft status`, the command may still be running. |
+| `5` | Only `status`: the deployment is running or waits for its time. | No, wait for its result. |
 
-Any other exit status, or no JSON with `--json`, means that deployraft itself was interrupted, for example by a time limit or Ctrl+C. Treat it like `4`.
+Any other exit status, or no JSON with `--json`, means that deployraft itself was interrupted. After Ctrl+C it is `130`, so that a loop in a shell does not go on to the next deployment. Treat it like `4`.
 
 The command starts only after deployraft and the server confirm the connection to each other, so a connection lost before that never leaves a deployment running.
+
+### When the connection is lost
+
+The deployment runs on the server and does not need the connection. After Ctrl+C, a closed terminal or a broken connection it goes on, and `deployraft status website` shows its state:
+
+```text
+$ deployraft status website
+SUCCESS: the last deployment of website succeeded 5 min ago
+Started: 2026-12-29 18:03:12 CET
+Finished: 2026-12-29 18:06:20 CET
+Commit: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+```
+
+| State | Meaning |
+| --- | --- |
+| `RUNNING` | The command is still running. |
+| `SUCCESS`, `FAILURE` | The command ended, with this result. |
+| `INTERRUPTED` | The deployment stopped before it saved a result, for example because the server restarted. Some steps may have run, check the server. |
+| `SCHEDULED` | The job waits in the `at` queue. |
+| `NOT STARTED` | The connection was lost just before the start, the scheduled job was removed from the queue or could not open the directory. |
+| `NO RECORD` | The server knows no deployment of this app, for example before the first one with this version of deployraft. |
+| `UNKNOWN` | The time of a scheduled job has passed, but it did not start. Check that the `at` service, `atd`, is running. |
+
+- **Ctrl+C does not stop a deployment.** To stop it, end its processes on the server.
+- **Do not start it again before checking its state.** Nothing stops two deployments of the same app from running at the same time.
+- **A forwarded SSH agent is gone after a disconnection.** A later `git pull` then fails, use a deploy key on the server.
+- **`INTERRUPTED` after every disconnection** means that the server ends all processes of a user who logs out, `KillUserProcesses=yes` in systemd. Ask its administrator to add your account to `KillExcludeUsers=` in `/etc/systemd/logind.conf`, for example `KillExcludeUsers=root deploy`, and to restart `systemd-logind`. Until then stay connected or schedule the deployment.
 
 Commands run with `/bin/sh` in the app directory, without a terminal or standard input:
 
 - **Chain steps with `&&`.** Only the exit status of the whole command counts, so `a; b` reports success when `a` fails and `b` succeeds.
 - **No interactive prompts.** Commands that ask for input, including `sudo` with a password, will not work. Use `sudo -n` with a NOPASSWD rule if you need it.
 - **The whole command must be valid from the start.** The server checks its syntax before running it. Put a command that first turns on special shell syntax, for example with `shopt -s extglob`, in a script on the server.
-- **Redirect the output of background processes,** for example `server >/dev/null 2>&1 &`. Otherwise deployraft waits until they end.
+- **Redirect the output of background processes,** for example `server >/dev/null 2>&1 &`. deployraft does not wait for them, and what they print later still goes to the log of this deployment.
 - **No accounts restricted to another command.** If the server replaces the command, for example with `command="..."` in `authorized_keys`, deployraft cannot confirm the result and does not know whether the replacement ran, even when it reports that your command was not started.
 - **Nothing on the server may take over the session.** The account's startup files must not read standard input, and standard error must stay separate from standard output. Otherwise deployraft waits without an end and the command does not start.
 - **Keep secrets out of commands.** Commands appear in process lists and, with `--verbose`, in the log. Some shells also quote a command in their error messages, for example when one of its steps is killed, and deployraft shows these messages.
@@ -138,33 +173,52 @@ With `--json`, standard output contains exactly one JSON object, also when the a
 
 | Field | Meaning |
 | --- | --- |
-| `result` | `success`, `scheduled`, `command_failed`, `config_error`, `connection_failed` or `unknown`. The exit status matches it, as in the table above. |
-| `retry_safe` | `true` only when the command certainly did not start. |
+| `result` | `success`, `scheduled`, `command_failed`, `config_error`, `connection_failed` or `unknown`. `status` adds `running`, `interrupted`, `not_started` and `no_record`. The exit status matches it, as in the table above. |
+| `retry_safe` | `true` only when the command certainly did not start. After a failed `status` or `logs` it is always `false`, because the deployment may be running. |
 | `message` | The result in words, with a hint what to do. |
-| `log_path` | The full log, or `null` when the problem was found before creating it. |
+| `log_path` | The full log on your computer, or `null` when there is none, as always for `status`. |
 | `log_tail` | The last 50 lines printed by SSH and the command, at most 16 KB, or `null`. |
 
-`deployraft apps --json` prints `{"apps": [...]}`, each with `name`, `server`, `directory` and `at`, which is `null` when the app is not scheduled. A problem with the configuration is reported in the format above.
+`deployraft status APP --json` adds these fields, each `null` when it is not known:
+
+| Field | Meaning |
+| --- | --- |
+| `started_at`, `finished_at` | Start and end in Unix seconds, by the clock of the server. |
+| `exit_status` | The exit status of the command. |
+| `commit` | The commit in the app directory after the command ended, when it is a git repository. |
+| `scheduled_for` | The date of the next scheduled job, as `at` prints it, in the server's timezone. |
+
+`logs` prints only text. `deployraft apps --json` prints `{"apps": [...]}`, each with `name`, `server`, `directory` and `at`, which is `null` when the app is not scheduled. A problem with the configuration is reported in the format above.
 
 ## AI agents
 
-A coding agent that runs deployraft in your terminal can check things on its own and still ask you before every deployment. In the agent's permission settings, allow only the commands that do not change the server, now `deployraft apps`, and let it ask about everything else.
+A coding agent that runs deployraft in your terminal can check things on its own and still ask you before every deployment. In the agent's permission settings, allow only the commands that do not change the server, `deployraft apps`, `deployraft status` and `deployraft logs`, and let it ask about everything else.
 
 - **Do not allow `deployraft` or `deployraft --json` as a whole, and do not only block `deployraft deploy`.** The short form `deployraft website` deploys too.
 - **Tell the agent to put `--json` after the command,** as in `deployraft apps --json`, so that the permission still matches. It then sees what happened, the last lines of the output and whether it may run the deployment again.
+- **A time limit of the agent does not stop a deployment.** Tell the agent to use `deployraft status APP --json` until the exit status is not `5`, and never to deploy again because the first run took too long.
+- **The agent sees what your commands print.** `status` and `logs` show it the output of the deployment, so keep secrets out of it.
 - **This prevents mistakes, not misuse.** An agent that can use your SSH key can connect to the server without deployraft.
 
 ## Scheduling
 
 With `at = "HH:MM"`, deployraft submits the command to the server's `at` queue instead of running it. The job runs once, today or tomorrow if that time has already passed, in the server's timezone. The server's confirmation, including the chosen date, is saved in the log.
 
-- deployraft only confirms that the job was queued, it does not wait for the result. Running the same app again queues another job.
+- `deploy` only confirms that the job was queued. `deployraft status APP` shows the planned date and later the result, `deployraft logs APP` the log. Running the same app again queues another job.
+- A job queued by a version of deployraft without `status` leaves no record.
+- The output goes to the record, so `at` does not send it by mail.
 - The job runs after you disconnect, so a forwarded SSH agent is gone by then. A `git pull` needs a deploy key on the server.
 - Inspect or cancel queued jobs on the server with `atq` and `atrm`.
 
 ## Logs
 
-Each deployment writes a log to `~/.local/state/deployraft/logs` (or `$XDG_STATE_HOME/deployraft/logs`): the app, server, directory, start and end time, SSH output and the result, `SUCCESS`, `FAILURE` or `SCHEDULED`. Log files are readable only by you and are kept until you delete them.
+The server keeps a record of each deployment in `~/.local/state/deployraft/deployments` of the SSH account: the start and end time, the commit, the result and the full output of the command. The last 50 records of each app are kept.
+
+- Only this account can read the records, because the output may contain confidential data.
+- Records belong to the name of the app and the SSH account. Everyone who deploys an app under the same name with the same account sees the same records, so give different apps different names.
+- A deployment does not start when its record cannot be saved, for example on a full disk.
+
+On your computer each deployment writes a log to `~/.local/state/deployraft/logs` (or `$XDG_STATE_HOME/deployraft/logs`): the app, server, directory, start and end time, SSH output and the result. It ends where the connection ended, the log on the server is complete. These files are readable only by you and are kept until you delete them.
 
 ## License
 

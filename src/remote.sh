@@ -1,0 +1,335 @@
+# Runs on the server in /bin/sh. remote_script() in main.rs puts the values from the
+# configuration before this file and removes the comments.
+#
+# Every variable starts with dr_, because assigning a variable that the server exports
+# would change it for the deployment command too.
+#
+# The record of a deployment is a directory named <start in Unix seconds>-<process number>:
+#   log                  everything the command printed
+#   process              the process that runs the command, until the result is known
+#   scheduled            instead of process while a job waits for its time: the answer of at
+#   finished-<exit status>-<end in Unix seconds>-<commit>
+#   not-started-<reason>
+# A result is saved by renaming process, because that needs no space on a full disk and
+# nobody can see it half done.
+
+dr_records=$HOME/.local/state/deployraft/deployments/$dr_app
+
+dr_refuse() {
+    echo "deployraft: refused $1" >&2
+    exit 1
+}
+
+# Sets dr_identity, which no other process has, also when it gets the same number later or
+# after a restart of the server.
+dr_identify() {
+    { read -r dr_stat <"/proc/$1/stat" && read -r dr_boot </proc/sys/kernel/random/boot_id; } 2>/dev/null ||
+        return 1
+
+    # The process name in brackets can contain spaces. After it the first field is the state
+    # and the 20th the start time.
+    # shellcheck disable=SC2086
+    set -- ${dr_stat##*) }
+
+    case $1 in
+        Z | X) return 1 ;;
+    esac
+
+    dr_identity=$dr_boot-${20}
+}
+
+dr_alive() {
+    dr_identify "$1" && [ "$dr_identity" = "$2" ]
+}
+
+# Creates the record under a temporary name, so that an unfinished one is never read.
+dr_create() {
+    # shortcut: the order of the records depends on the clock, so one that was set back puts a
+    # new record before older ones, number the records when that happens.
+    dr_id=$(date +%s)-$$
+    dr_record=$dr_records/$dr_id
+    dr_new=$dr_records/.new-$dr_id
+
+    dr_identify $$ || dr_refuse system
+
+    # Only the record is private. The command has to keep the umask of the account.
+    if (
+        umask 077
+        mkdir -p "$dr_records" && mkdir "$dr_new" && : >"$dr_new/log" || exit 1
+
+        if [ -n "$dr_at" ]; then
+            : >"$dr_new/scheduled"
+        else
+            echo "$$ $dr_identity" >"$dr_new/process"
+        fi && mv "$dr_new" "$dr_record"
+    ) 2>/dev/null; then
+        return
+    fi
+
+    rm -rf "$dr_new"
+    dr_refuse record
+}
+
+dr_run() {
+    # The group hides what this shell says itself: older bash prints the whole command, which
+    # may contain secrets, when a signal kills it.
+    { /bin/sh -c "$dr_command" </dev/null >>"$dr_record/log" 2>&1 3<&-; } 2>/dev/null
+    dr_exit=$?
+}
+
+dr_save() {
+    dr_commit=$( (cd -- "$dr_directory" && git rev-parse --verify HEAD) 2>/dev/null)
+    mv "$dr_record/process" "$dr_record/finished-$dr_exit-$(date +%s)-$dr_commit"
+
+    # Keeps the last 50 records.
+    set -- "$dr_records"/[0-9]*
+
+    while [ $# -gt 50 ]; do
+        dr_inspect "$1"
+
+        case $dr_state in
+            running | scheduled | overdue) ;;
+            *) rm -rf "$1" ;;
+        esac
+
+        shift
+    done
+}
+
+# Copies the log to the connection while the command runs. It ends on its own only after this
+# shell was killed. Otherwise its number could belong to another process when it is stopped.
+dr_follow() {
+    trap "exit" TERM
+    dr_self=$dr_identity
+
+    while dr_alive $$ "$dr_self"; do
+        cat <&3 2>/dev/null
+        sleep 1 >/dev/null 2>&1 3<&- &
+        wait $!
+    done
+
+    cat <&3
+    echo "deployraft: interrupted" >&2
+}
+
+# Sets dr_state and the details of a record.
+dr_inspect() {
+    dr_state=interrupted
+    dr_result=
+    dr_finished=
+    dr_revision=
+    dr_reason=
+    dr_time=
+
+    # shortcut: only the shell that waits for the command is checked, so a command that
+    # outlives it counts as interrupted, check its whole process group when that happens.
+    # This comes before looking for the result, because the result is saved before the end.
+    if { read -r dr_pid dr_saved <"$1/process"; } 2>/dev/null && dr_alive "$dr_pid" "$dr_saved"; then
+        dr_state=running
+    fi
+
+    for dr_file in "$1"/finished-* "$1"/not-started-*; do
+        dr_name=${dr_file##*/}
+
+        case $dr_name in
+            *"*") ;;
+            finished-*)
+                dr_state=finished
+                dr_name=${dr_name#finished-}
+                dr_result=${dr_name%%-*}
+                dr_name=${dr_name#*-}
+                dr_finished=${dr_name%%-*}
+                dr_revision=${dr_name#*-}
+                ;;
+            *)
+                dr_state=not-started
+                dr_reason=${dr_name#not-started-}
+                ;;
+        esac
+    done
+
+    if [ -e "$1/scheduled" ]; then
+        dr_state=scheduled
+        dr_time=$(sed -n "s/^job \([0-9]*\) at /\1 /p" "$1/scheduled" 2>/dev/null)
+        dr_job=${dr_time%% *}
+        dr_time=${dr_time#* }
+
+        # A job starts within a day. BusyBox cannot read the date that at prints.
+        dr_due=$(date -d "${dr_time:-unknown}" +%s 2>/dev/null) || {
+            dr_due=${1##*/}
+            dr_due=$((${dr_due%-*} + 90000))
+        }
+
+        # shortcut: without the number a job that left the queue counts as waiting for up to 25
+        # hours, read it in another way when a server with a different at has to be supported.
+        if [ -n "$dr_job" ] && dr_queue=$(atq 2>/dev/null) &&
+            ! printf "%s\n" "$dr_queue" | grep "^${dr_job}[^0-9]" >/dev/null; then
+            dr_state=not-started
+            dr_reason=queue
+        elif [ "$(date +%s)" -gt $((dr_due + 300)) ]; then
+            dr_state=overdue
+            dr_reason=${dr_time:-an unknown time}
+        fi
+    fi
+}
+
+# Finds the deployment to show: the one that is running, otherwise the newest.
+dr_find() {
+    dr_shown=
+    dr_shown_state=
+    dr_next=
+    set -- "$dr_records"/[0-9]*
+
+    # Nothing has matched. A missing file is not enough, because a job that starts gives its
+    # record a new name.
+    if [ "$1" = "$dr_records/[0-9]*" ]; then
+        return
+    fi
+
+    for dr_candidate; do
+        dr_inspect "$dr_candidate"
+
+        if [ ! -e "$dr_candidate" ]; then
+            dr_find
+            return
+        fi
+
+        case $dr_action-$dr_state in
+            status-scheduled) dr_next=${dr_time:-an unknown time} ;;
+            logs-scheduled | logs-overdue | logs-not-started) continue ;;
+        esac
+
+        if [ "$dr_state" = running ] || [ "$dr_shown_state" != running ]; then
+            dr_shown=$dr_candidate
+            dr_shown_state=$dr_state
+        fi
+    done
+}
+
+dr_print() {
+    if [ -n "$2" ]; then
+        echo "deployraft: $1 $2"
+    fi
+}
+
+dr_print_time() {
+    if [ -n "$2" ]; then
+        dr_print "$1" "$2 $(date -d "@$2" "+%Y-%m-%d %H:%M:%S %Z" 2>/dev/null || echo "$2 (Unix seconds)")"
+    fi
+}
+
+if [ -n "$dr_pending" ]; then
+    # The job of at. It does not run the command when it cannot take over its record.
+    dr_record=$dr_records/$(date +%s)-$$
+
+    dr_identify $$ &&
+        (umask 077 && echo "$$ $dr_identity" >"$dr_records/$dr_pending/process") &&
+        mv "$dr_records/$dr_pending" "$dr_record" &&
+        rm "$dr_record/scheduled" || exit 1
+
+    if cd -- "$dr_directory" 2>>"$dr_record/log"; then
+        dr_run
+        dr_save
+    else
+        mv "$dr_record/process" "$dr_record/not-started-directory"
+    fi
+
+    exit
+fi
+
+if [ "$dr_action" != deploy ]; then
+    dr_find
+
+    # Again when the job has started in the meantime and gave the record a new name.
+    until [ -z "$dr_shown" ] || {
+        dr_inspect "$dr_shown"
+        [ -e "$dr_shown" ]
+    }; do
+        dr_find
+    done
+
+    if [ -z "$dr_shown" ]; then
+        dr_print state none
+        echo "deployraft: log"
+        exit
+    fi
+
+    dr_shown=${dr_shown##*/}
+    dr_print state "$dr_state"
+    dr_print now "$(date +%s)"
+    dr_print_time started "${dr_shown%-*}"
+    dr_print_time finished "$dr_finished"
+    dr_print exit "$dr_result"
+    dr_print commit "$dr_revision"
+    dr_print reason "$dr_reason"
+    dr_print scheduled "$dr_next"
+    echo "deployraft: log"
+
+    case $dr_action-$dr_state in
+        # The log is empty, and the record can get a new name at any moment.
+        status-scheduled | status-overdue) ;;
+        status-*) tail -c 16384 "$dr_records/$dr_shown/log" ;;
+        *) cat "$dr_records/$dr_shown/log" ;;
+    esac
+
+    exit
+fi
+
+if [ -n "$dr_at" ]; then
+    command -v at >/dev/null || dr_refuse at
+    # at also needs the directory it is called from, when the job starts. That one is checked
+    # by the job itself, so it stays in the home directory.
+    (cd -- "$dr_directory") || dr_refuse directory
+else
+    cd -- "$dr_directory" || dr_refuse directory
+fi
+
+# Read from standard input, because older dash and BusyBox ignore -n together with -c and run
+# the command. The message is hidden, because bash quotes the command.
+printf "%s\n" "$dr_command" | /bin/sh -n 2>/dev/null || dr_refuse syntax
+
+dr_create
+# In a subshell, because writing to a broken connection ends the shell that does it.
+(echo "deployraft: ready" >&2)
+
+if ! read -r dr_start || [ "$dr_start" != start ]; then
+    if [ -n "$dr_at" ]; then
+        mv "$dr_record/scheduled" "$dr_record/not-started-connection"
+    else
+        mv "$dr_record/process" "$dr_record/not-started-connection"
+    fi
+
+    exit 1
+fi
+
+if [ -n "$dr_at" ]; then
+    # On Red Hat at runs the job in $SHELL. The command gets the original value back.
+    dr_queue=$(
+        printf "%s\n" "SHELL='$SHELL'" "dr_pending=$dr_id" "$dr_script" | SHELL=/bin/sh at -v "$dr_at" 2>&1
+    )
+    dr_exit=$?
+
+    # Saved before it is printed, because the connection may be broken.
+    if [ "$dr_exit" = 0 ]; then
+        # This fails without harm when the job has already started and renamed the record.
+        { printf "%s\n" "$dr_queue" >"$dr_record/scheduled"; } 2>/dev/null
+    else
+        rm -rf "$dr_record"
+    fi
+
+    printf "%s\n" "$dr_queue"
+else
+    exec 3<"$dr_record/log"
+    dr_follow &
+    dr_follower=$!
+    dr_run
+
+    # Stopped before saving the result, which must not wait for a broken connection. What it
+    # has not copied yet is copied here, because both read from the same place in the file.
+    kill "$dr_follower"
+    dr_save
+    { wait "$dr_follower"; } 2>/dev/null
+    cat <&3
+fi
+
+echo "deployraft: finished $dr_exit" >&2
