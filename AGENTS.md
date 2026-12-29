@@ -15,7 +15,7 @@ cargo test --locked
 cargo package --locked
 ```
 
-Before committing, add `--allow-dirty` to `cargo package`, because it refuses uncommitted changes.
+Before committing, run `cargo package --locked --allow-dirty --target-dir target/package-check`. It refuses uncommitted changes without `--allow-dirty`, and in the shared target directory it makes later `cargo test` runs use an outdated program.
 
 Never test with your own configuration, because an app name alone starts a deployment. Use `cargo run -- --config <test file> ...`.
 
