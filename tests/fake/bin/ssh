@@ -13,5 +13,26 @@ case "$FAKE_SSH" in
         ;;
     lost_before_start) /bin/sh -c "$script" </dev/null 2>/dev/null; exit 255 ;;
     restricted) exit 0 ;;
-    *) exec /bin/sh -c "$script" ;;
 esac
+
+# Like a real server, the remote shell only sees the pipes of the connection, which break when
+# this program ends, and it does not end together with it.
+pipes=$(mktemp -d "$HOME/../connection-XXXXXX")
+mkfifo "$pipes/output" "$pipes/messages"
+exec 4<&0
+setsid /bin/sh -c "$script" <&4 4<&- >"$pipes/output" 2>"$pipes/messages" &
+server=$!
+exec 4<&-
+cat "$pipes/output" &
+output=$!
+cat "$pipes/messages" >&2 &
+messages=$!
+trap 'kill $output $messages; exit 255' TERM INT
+{ wait $server; } 2>/dev/null
+status=$?
+wait $output $messages
+rm -r "$pipes"
+
+# A remote shell killed by a signal gives the same status as a lost connection.
+[ "$status" -lt 128 ] || status=255
+exit $status

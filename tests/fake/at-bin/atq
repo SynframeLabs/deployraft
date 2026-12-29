@@ -1,0 +1,15 @@
+#!/bin/sh
+printf '15\tFri Jan  1 02:00:00 2100 a AD\\carol\n'
+[ ! -e "$HOME/job" ] || printf '5\tThu Dec 31 02:00:00 2099 a deploy\n'
+
+# A test can write here after how many looks at the queue the job starts.
+if [ -e "$HOME/start" ]; then
+    read -r looks <"$HOME/start"
+    echo $((looks - 1)) >"$HOME/start"
+
+    if [ "$looks" = 1 ]; then
+        rm "$HOME/start"
+        /bin/sh <"$HOME/job"
+        rm "$HOME/job"
+    fi
+fi
