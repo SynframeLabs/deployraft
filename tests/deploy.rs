@@ -291,7 +291,7 @@ fn reports_a_problem_found_before_the_command_starts() {
 fn schedules_a_job_that_leaves_a_record() {
     let sandbox = Sandbox::new("scheduled");
     let path = sandbox.path(&[FAKE_SSH, FAKE_AT]);
-    let app = sandbox.app("echo 'it'\"'\"'s \\n' done") + "at = \"02:00\"\n";
+    let app = sandbox.app("printf '%s\\n' 'it'\"'\"'s \\n done'") + "at = \"02:00\"\n";
     let deploy = |at_status| {
         let output = sandbox.deploy(
             &app,
