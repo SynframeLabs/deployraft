@@ -2,23 +2,31 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HELP: &str = "Deployraft - run a deployment over SSH
 
-Usage: deployraft [--config PATH] [--verbose] [--] APP
+Usage: deployraft [OPTIONS] COMMAND
+
+Commands that only read:
+  apps           List the configured applications, without connecting to a server
+
+Commands that change the server:
+  deploy APP     Run or schedule the deployment of APP
+  APP            Short form of deploy APP
 
 Options:
   --config PATH  Configuration file (default: ~/.config/deployraft/config.toml)
   --verbose      Print progress, output and the full command (may expose secrets)
-  --             End options
+  --             End options and commands, the next argument is APP
   -h, --help     Show this help
 
 An absolute XDG_CONFIG_HOME overrides ~/.config.
@@ -27,7 +35,9 @@ An absolute XDG_CONFIG_HOME overrides ~/.config.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
     servers: BTreeMap<String, Server>,
+    #[serde(default)]
     apps: BTreeMap<String, App>,
 }
 
@@ -60,6 +70,21 @@ struct App {
 
 fn default_port() -> u16 {
     22
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Help,
+    Apps,
+    // Every name given, so an unknown first one can be reported before the extra ones.
+    Deploy(Vec<String>),
+}
+
+#[derive(Debug, PartialEq)]
+struct Arguments {
+    action: Action,
+    config_path: Option<PathBuf>,
+    verbose: bool,
 }
 
 struct LogOutput {
@@ -157,45 +182,69 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args_os().skip(1);
-    let mut path = None;
-    let mut app_name = None;
+fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, String> {
+    let mut args = args.into_iter();
+    let mut command = None;
+    let mut app_names = Vec::new();
+    let mut config_path = None;
     let mut verbose = false;
     let mut parse_options = true;
 
     while let Some(arg) = args.next() {
         if parse_options && (arg == "-h" || arg == "--help") {
-            write!(io::stdout(), "{HELP}")?;
-            io::stdout().flush()?;
-            return Ok(());
+            return Ok(Arguments {
+                action: Action::Help,
+                config_path,
+                verbose,
+            });
         }
 
         if parse_options && arg == "--" {
             parse_options = false;
         } else if parse_options && arg == "--config" {
-            path = Some(PathBuf::from(
+            config_path = Some(PathBuf::from(
                 args.next().ok_or("--config requires a path")?,
             ));
         } else if parse_options && arg == "--verbose" {
             verbose = true;
         } else if parse_options && arg.to_string_lossy().starts_with('-') {
-            return Err(format!("unknown option: {}", arg.to_string_lossy()).into());
-        } else if app_name.is_some() {
-            return Err("expected exactly one application name".into());
+            return Err(format!("unknown option: {}", arg.to_string_lossy()));
+        } else if parse_options
+            && command.is_none()
+            && app_names.is_empty()
+            && (arg == "apps" || arg == "deploy")
+        {
+            command = Some(arg);
+        } else if command.as_ref().is_some_and(|command| command == "apps") {
+            return Err(
+                "apps takes no arguments. To deploy an application named \"apps\", use: deployraft deploy apps"
+                    .into(),
+            );
         } else {
-            app_name = Some(arg.into_string().map_err(|_| "invalid application name")?);
+            app_names.push(arg.into_string().map_err(|_| "invalid application name")?);
         }
     }
 
-    let app_name = app_name.ok_or_else(|| format!("application name is required\n\n{HELP}"))?;
-    let path = match path {
-        Some(path) => path,
-        None => default_config_path()?,
+    let action = if command.is_some_and(|command| command == "apps") {
+        Action::Apps
+    } else if app_names.is_empty() {
+        return Err(format!("application name is required\n\n{HELP}"));
+    } else {
+        Action::Deploy(app_names)
     };
-    let contents = fs::read_to_string(&path)
+
+    Ok(Arguments {
+        action,
+        config_path,
+        verbose,
+    })
+}
+
+fn load_config(path: &Path) -> Result<Config, String> {
+    let contents = fs::read_to_string(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let config: Config = toml::from_str(&contents).map_err(|error: toml::de::Error| {
+
+    toml::from_str(&contents).map_err(|error: toml::de::Error| {
         let position = error
             .span()
             .map(|span| format!(" at byte {}", span.start + 1))
@@ -205,11 +254,103 @@ fn run() -> Result<(), Box<dyn Error>> {
             "invalid configuration in {}{position}. Check TOML syntax, required fields and value types",
             path.display()
         )
+    })
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let arguments = parse_arguments(env::args_os().skip(1))?;
+
+    if arguments.action == Action::Help {
+        write!(io::stdout(), "{HELP}")?;
+        io::stdout().flush()?;
+        return Ok(());
+    }
+
+    let config_path = match arguments.config_path {
+        Some(path) => path,
+        None => default_config_path()?,
+    };
+    let config = load_config(&config_path)?;
+
+    match arguments.action {
+        Action::Help => Ok(()),
+        Action::Apps => Ok(list_apps(&config, &config_path, &mut io::stdout().lock())?),
+        Action::Deploy(app_names) => run_deployment(&app_names, &config, arguments.verbose),
+    }
+}
+
+fn list_apps(config: &Config, config_path: &Path, output: &mut impl Write) -> io::Result<()> {
+    if config.apps.is_empty() {
+        return writeln!(
+            output,
+            "No applications configured. Add one to {}",
+            config_path.display()
+        );
+    }
+
+    let name_width = config
+        .apps
+        .keys()
+        .map(|name| name.chars().count())
+        .fold("APP".len(), usize::max);
+    let server_width = config
+        .apps
+        .values()
+        .map(|app| app.server.chars().count())
+        .fold("SERVER".len(), usize::max);
+
+    writeln!(
+        output,
+        "{:name_width$}  {:server_width$}  DIRECTORY",
+        "APP", "SERVER"
+    )?;
+
+    // The command is left out on purpose, it may contain secrets.
+    for (name, app) in &config.apps {
+        write!(
+            output,
+            "{name:name_width$}  {:server_width$}  {}",
+            app.server, app.directory
+        )?;
+
+        if let Some(at) = &app.at {
+            write!(output, "  (deploy schedules it for {at} server time)")?;
+        }
+
+        writeln!(output)?;
+    }
+
+    Ok(())
+}
+
+fn find_app<'a>(config: &'a Config, app_names: &'a [String]) -> Result<(&'a str, &'a App), String> {
+    let app_name = app_names.first().ok_or("application name is required")?;
+    let app = config.apps.get(app_name).ok_or_else(|| {
+        let available = if config.apps.is_empty() {
+            "No applications configured".into()
+        } else {
+            let names = config.apps.keys().cloned().collect::<Vec<_>>().join(", ");
+            format!("Available applications: {names}")
+        };
+
+        format!(
+            "unknown application or command {app_name:?}. {available}. Available commands: apps, deploy"
+        )
     })?;
-    let app = config.apps.get(&app_name).ok_or_else(|| {
-        let names = config.apps.keys().cloned().collect::<Vec<_>>().join(", ");
-        format!("unknown application {app_name:?}. Available applications: {names}")
-    })?;
+
+    if app_names.len() > 1 {
+        return Err("expected exactly one application name".into());
+    }
+
+    Ok((app_name, app))
+}
+
+fn run_deployment(
+    app_names: &[String],
+    config: &Config,
+    verbose: bool,
+) -> Result<(), Box<dyn Error>> {
+    let (app_name, app) = find_app(config, app_names)?;
     let server = config
         .servers
         .get(&app.server)
@@ -217,8 +358,8 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     validate(server, app)?;
 
-    let mut output = create_log(&app_name, verbose)?;
-    let result = deploy(&app_name, server, app, &mut output);
+    let mut output = create_log(app_name, verbose)?;
+    let result = deploy(app_name, server, app, &mut output);
 
     if let Err(error) = &result {
         writeln!(output, "FAILURE: {error}")?;
@@ -484,4 +625,128 @@ fn execute(server: &Server, script: &str, output: &mut LogOutput) -> Result<(), 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Arguments, String> {
+        parse_arguments(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn selects_the_action() {
+        let deploy = |name: &str| Action::Deploy(vec![name.into()]);
+
+        for (args, expected) in [
+            (vec!["api"], deploy("api")),
+            (vec!["deploy", "api"], deploy("api")),
+            (vec!["--", "api"], deploy("api")),
+            (vec!["deploy", "--", "-api"], deploy("-api")),
+            (vec!["my 'app'; $(id)"], deploy("my 'app'; $(id)")),
+            (vec!["apps"], Action::Apps),
+            (vec!["deploy", "apps"], deploy("apps")),
+            (vec!["--", "apps"], deploy("apps")),
+            (vec!["deploy", "deploy"], deploy("deploy")),
+            (vec!["apps", "--help"], Action::Help),
+        ] {
+            assert_eq!(parse(&args).unwrap().action, expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_options_around_the_command() {
+        for args in [
+            ["--config", "a.toml", "--verbose", "deploy", "api"],
+            ["deploy", "--config", "a.toml", "--verbose", "api"],
+            ["deploy", "api", "--verbose", "--config", "a.toml"],
+        ] {
+            let expected = Arguments {
+                action: Action::Deploy(vec!["api".into()]),
+                config_path: Some("a.toml".into()),
+                verbose: true,
+            };
+
+            assert_eq!(parse(&args).unwrap(), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_arguments() {
+        for (args, expected) in [
+            (vec![], "application name is required"),
+            (vec!["deploy"], "application name is required"),
+            (vec!["apps", "api"], "apps takes no arguments"),
+            (vec!["apps", "--", "api"], "apps takes no arguments"),
+            (vec!["apps", "--json"], "unknown option: --json"),
+        ] {
+            let error = parse(&args).unwrap_err();
+
+            assert!(error.starts_with(expected), "{args:?}: {error}");
+        }
+    }
+
+    fn config() -> Config {
+        toml::from_str(
+            r#"
+            [apps.api]
+            server = "missing"
+            directory = "/srv/api"
+            command = "SECRET=1 make"
+            at = "02:00"
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn deploys_only_a_single_known_app() {
+        for (args, expected) in [
+            (vec!["api"], Ok("api")),
+            (vec!["aps"], Err("unknown application or command \"aps\"")),
+            (
+                vec!["deplyo", "api"],
+                Err("unknown application or command \"deplyo\""),
+            ),
+            (
+                vec!["api", "apps"],
+                Err("expected exactly one application name"),
+            ),
+            (
+                vec!["deploy", "api", "api"],
+                Err("expected exactly one application name"),
+            ),
+        ] {
+            let Action::Deploy(names) = parse(&args).unwrap().action else {
+                panic!("{args:?} is not a deployment");
+            };
+            let config = config();
+
+            match (find_app(&config, &names), expected) {
+                (Ok((name, _)), Ok(expected)) => assert_eq!(name, expected),
+                (Err(error), Err(expected)) => assert!(error.starts_with(expected), "{error}"),
+                (result, _) => panic!("{args:?}: {:?}", result.map(|(name, _)| name)),
+            }
+        }
+    }
+
+    #[test]
+    fn lists_apps_without_their_commands() {
+        let list = |config: &Config| {
+            let mut output = Vec::new();
+            list_apps(config, Path::new("/config.toml"), &mut output).unwrap();
+            String::from_utf8(output).unwrap()
+        };
+
+        assert_eq!(
+            list(&config()),
+            "APP  SERVER   DIRECTORY\n\
+             api  missing  /srv/api  (deploy schedules it for 02:00 server time)\n"
+        );
+        assert_eq!(
+            list(&toml::from_str("").unwrap()),
+            "No applications configured. Add one to /config.toml\n"
+        );
+    }
 }
