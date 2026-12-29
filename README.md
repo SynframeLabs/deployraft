@@ -3,6 +3,7 @@
 Run a deployment command on a server with one word. Describe your servers and apps once in a TOML file, then `deployraft website` connects over SSH, changes to the app's directory and runs its command, now or at a scheduled time.
 
 ```text
+$ deployraft apps           # list the configured apps, nothing is run
 $ deployraft website        # pull and rebuild the site now
 $ deployraft api-nightly    # queue the API deploy for 02:00 server time
 ```
@@ -78,10 +79,19 @@ Passwords are never stored. SSH asks for them, and for key passphrases, in the t
 ## Usage
 
 ```sh
-deployraft website                  # run quietly, details go to the log
-deployraft --verbose website        # also print progress and remote output
-deployraft --config ./deploy.toml website
+deployraft apps                     # list the configured apps
+deployraft deploy website           # run quietly, details go to the log
+deployraft website                  # short form of the line above
+deployraft --verbose deploy website # also print progress and remote output
+deployraft --config ./deploy.toml deploy website
 ```
+
+| Command | What it does | Changes the server |
+| --- | --- | --- |
+| `apps` | Lists each app with its server, directory and schedule. It does not connect to the server or show the command, which may contain secrets. | No |
+| `deploy APP`, `APP` | Runs the app's command, or schedules it when the app has `at`. | Yes |
+
+If an app has the same name as a command, for example `apps`, deploy it with `deployraft deploy apps`.
 
 The exit status is zero on success and nonzero on failure, so deployraft works in scripts and CI.
 
@@ -91,6 +101,13 @@ Commands run with `/bin/sh` in the app directory, without a terminal or standard
 - **No interactive prompts.** Commands that ask for input, including `sudo` with a password, will not work. Use `sudo -n` with a NOPASSWD rule if you need it.
 - **Keep secrets out of commands.** Commands appear in process lists and, with `--verbose`, in the log.
 - **Retry with care.** If the connection drops mid-run, the command may already have finished on the server. Check before running it again.
+
+## AI agents
+
+A coding agent that runs deployraft in your terminal can check things on its own and still ask you before every deployment. In the agent's permission settings, allow only the commands that do not change the server, now `deployraft apps`, and let it ask about everything else.
+
+- **Do not allow `deployraft` as a whole, and do not only block `deployraft deploy`.** The short form `deployraft website` deploys too.
+- **This prevents mistakes, not misuse.** An agent that can use your SSH key can connect to the server without deployraft.
 
 ## Scheduling
 
@@ -102,7 +119,7 @@ With `at = "HH:MM"`, deployraft submits the command to the server's `at` queue i
 
 ## Logs
 
-Each run writes a log to `~/.local/state/deployraft/logs` (or `$XDG_STATE_HOME/deployraft/logs`): the app, server, directory, start and end time, SSH output and the result, `SUCCESS`, `FAILURE` or `SCHEDULED`. Log files are readable only by you and are kept until you delete them.
+Each deployment writes a log to `~/.local/state/deployraft/logs` (or `$XDG_STATE_HOME/deployraft/logs`): the app, server, directory, start and end time, SSH output and the result, `SUCCESS`, `FAILURE` or `SCHEDULED`. Log files are readable only by you and are kept until you delete them.
 
 ## License
 

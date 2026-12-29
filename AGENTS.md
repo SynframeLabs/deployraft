@@ -25,6 +25,7 @@ Safety:
 
 - Values from the configuration and the command line are passed to `ssh` as separate arguments and to the remote shell in single quotes. None of them can become another command or an SSH option. The only text run as a command is one the user configured to be run.
 - Commands that only check something never run the deployment command and never change anything on the server. Users give AI agents standing permission to run these commands.
+- `apps`, the command that lists the configured apps, never runs the deployment command and does not connect to the server.
 - The deployment command may contain secrets. Print it only with `--verbose`, together with the warning. Logs and other records of a deployment are readable only by their owner.
 - Host keys are verified by OpenSSH. Do not weaken or bypass this.
 
@@ -36,7 +37,6 @@ Results:
 
 For features deployraft does not have yet:
 
-- `apps`, a command that lists the configured apps, never runs the deployment command and does not connect to the server.
 - Machine-readable output is one valid document on standard output. Progress and warnings then go to standard error, and text from the server cannot break the format.
 - A lock against overlapping deployments also holds when two start at the same moment.
 - A restriction of access is enforced on the server, not only by the local configuration.
