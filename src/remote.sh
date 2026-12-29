@@ -10,9 +10,11 @@
 #   process              the process that runs the command, until the result is known
 #   scheduled            instead of process while a job waits for its time: the answer of at
 #   finished-<number>-<exit status>-<end in Unix seconds>-<commit>
+#   interrupted-<number>
 #   not-started-<reason>
 # The numbers give the order in which deployments started and ended. The clock does not,
-# because it can be set back.
+# because it can be set back. An interrupted deployment cannot save anything, so it gets its
+# number from the next one that starts or ends.
 # A result is saved by renaming process, because that needs no space on a full disk and
 # nobody can see it half done.
 
@@ -45,8 +47,8 @@ dr_alive() {
     dr_identify "$1" && [ "$dr_identity" = "$2" ]
 }
 
-# Sets dr_number to the next number. All of them have the same length, so that the names of the
-# records sort by it.
+# Sets dr_number to the next number, after giving one to each interrupted deployment. All of
+# them have the same length, so that the names of the records sort by it.
 dr_count() {
     dr_number=1000000
 
@@ -62,6 +64,15 @@ dr_count() {
     done
 
     dr_number=$((dr_number + 1))
+
+    for dr_process in "$dr_records"/[0-9]*/process; do
+        dr_inspect "${dr_process%/*}"
+
+        if [ "$dr_state" = interrupted ] &&
+            mv "$dr_process" "${dr_process%/*}/interrupted-$dr_number" 2>/dev/null; then
+            dr_number=$((dr_number + 1))
+        fi
+    done
 }
 
 # Creates the record under a temporary name, so that an unfinished one is never read.
@@ -137,10 +148,12 @@ dr_follow() {
 # Sets dr_state and the details of a record.
 dr_inspect() {
     dr_state=interrupted
-    dr_order=${1##*/}
-    dr_requested=${dr_order#*-}
+    # Without a number it was interrupted after everything that has one.
+    dr_order=9999999
+    dr_requested=${1##*/}
+    dr_created=${dr_requested%%-*}
+    dr_requested=${dr_requested#*-}
     dr_requested=${dr_requested%-*}
-    dr_order=${dr_order%%-*}
     dr_result=
     dr_finished=
     dr_revision=
@@ -154,7 +167,7 @@ dr_inspect() {
         dr_state=running
     fi
 
-    for dr_file in "$1"/finished-* "$1"/not-started-*; do
+    for dr_file in "$1"/finished-* "$1"/interrupted-* "$1"/not-started-*; do
         dr_name=${dr_file##*/}
 
         case $dr_name in
@@ -169,8 +182,12 @@ dr_inspect() {
                 dr_finished=${dr_name%%-*}
                 dr_revision=${dr_name#*-}
                 ;;
+            interrupted-*)
+                dr_order=${dr_name#interrupted-}
+                ;;
             *)
                 dr_state=not-started
+                dr_order=$dr_created
                 dr_reason=${dr_name#not-started-}
                 ;;
         esac
@@ -178,6 +195,7 @@ dr_inspect() {
 
     if [ -e "$1/scheduled" ]; then
         dr_state=scheduled
+        dr_order=$dr_created
         dr_time=$(sed -n "s/^job \([0-9]*\) at /\1 /p" "$1/scheduled" 2>/dev/null)
         dr_job=${dr_time%% *}
         dr_time=${dr_time#* }
@@ -227,7 +245,7 @@ dr_find() {
         esac
 
         if [ "$dr_state" = running ] ||
-            { [ "$dr_shown_state" != running ] && [ "$dr_order" -gt "$dr_shown_order" ]; }; then
+            { [ "$dr_shown_state" != running ] && [ "$dr_order" -ge "$dr_shown_order" ]; }; then
             dr_shown=$dr_candidate
             dr_shown_state=$dr_state
             dr_shown_order=$dr_order

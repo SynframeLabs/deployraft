@@ -125,7 +125,8 @@ impl Sandbox {
             .spawn()
             .unwrap();
         wait_until("the deployment to print", || {
-            self.status()["log_tail"] == "first"
+            let report = self.status();
+            report["result"] == "running" && report["log_tail"] == "first"
         });
         child
     }
@@ -591,6 +592,11 @@ fn tells_how_the_last_deployment_ended() {
     assert!(text.contains("\nStarted: 20"), "{text}");
 }
 
+fn shell_process(record: &Path) -> u32 {
+    let process = fs::read_to_string(record.join("process")).unwrap();
+    process.split_once(' ').unwrap().0.parse().unwrap()
+}
+
 fn newest_record(sandbox: &Sandbox) -> PathBuf {
     let mut records: Vec<_> = fs::read_dir(sandbox.records())
         .unwrap()
@@ -633,6 +639,24 @@ fn shows_the_deployment_that_ended_last() {
     fs::write(old.join("finished-1000002-0-9999999999-"), "").unwrap();
     fs::write(old.join("log"), "old").unwrap();
     assert_eq!(sandbox.status()["log_tail"], "old");
+
+    // One is interrupted before a newer one ends, another one after it.
+    let mut first = sandbox.start_waiting(&[]);
+    let shell = shell_process(&newest_record(&sandbox));
+    sandbox.deploy(
+        &sandbox.app(&format!("kill -9 {shell}; echo second")),
+        &[],
+        &[],
+    );
+    first.wait().unwrap();
+    assert_eq!(sandbox.status()["log_tail"], "second");
+
+    let mut first = sandbox.start_waiting(&[]);
+    let shell = shell_process(&newest_record(&sandbox));
+    sandbox.deploy(&sandbox.app("echo second"), &[], &[]);
+    kill("KILL", shell);
+    first.wait().unwrap();
+    assert_eq!(sandbox.status()["result"], "interrupted");
 
     let mut first = sandbox.start_waiting(&[]);
     let second = sandbox.deploy(&sandbox.app("echo second; exit 3"), &[], &[]);
