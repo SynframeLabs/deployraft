@@ -371,6 +371,17 @@ fn schedules_a_job_that_leaves_a_record() {
         assert!(!sandbox.home().join("start").exists());
     }
 
+    // The job cannot save its record.
+    deploy("0");
+    fs::create_dir(newest_record(&sandbox).join("process")).unwrap();
+    assert!(!run_job());
+    let (_, report) = status();
+    assert_eq!(report["result"], "not_started", "{report}");
+    assert!(
+        report["message"].as_str().unwrap().contains("disk space"),
+        "{report}"
+    );
+
     // The directory disappears before the time comes.
     deploy("0");
     fs::rename(sandbox.app_directory(), sandbox.root.join("moved")).unwrap();

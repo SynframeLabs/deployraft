@@ -253,10 +253,15 @@ if [ -n "$dr_pending" ]; then
     dr_count
     dr_record=$dr_records/$dr_number-$(date +%s)-$$
 
-    dr_identify $$ &&
-        (umask 077 && echo "$$ $dr_identity" >"$dr_waiting/process") &&
-        mv "$dr_waiting" "$dr_record" &&
-        rm "$dr_record/scheduled" || exit 1
+    if ! {
+        dr_identify $$ &&
+            (umask 077 && echo "$$ $dr_identity" >"$dr_waiting/process") &&
+            mv "$dr_waiting" "$dr_record" &&
+            rm "$dr_record/scheduled"
+    }; then
+        mv "$dr_waiting/scheduled" "$dr_waiting/not-started-record"
+        exit 1
+    fi
 
     if cd -- "$dr_directory" 2>>"$dr_record/log"; then
         dr_run

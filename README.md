@@ -11,7 +11,7 @@ $ deployraft api-nightly      # queue the API deploy for 02:00 server time
 
 A deployment goes on when the connection is lost, and its result and log wait for you on the server.
 
-No agent on the server: it only needs SSH, `/bin/sh`, a home directory the account can write to and, for scheduling, `at`.
+No agent on the server: it only needs SSH, `/bin/sh`, `/proc`, a home directory the account can write to and, for scheduling, `at`.
 
 ## Installation
 
@@ -138,7 +138,7 @@ Commit: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 | `SUCCESS`, `FAILURE` | The command ended, with this result. |
 | `INTERRUPTED` | The deployment stopped before it saved a result, for example because the server restarted. Some steps may have run, check the server. |
 | `SCHEDULED` | The job waits in the `at` queue. |
-| `NOT STARTED` | The connection was lost just before the start, the scheduled job was removed from the queue or could not open the directory. |
+| `NOT STARTED` | The connection was lost just before the start, or the scheduled job was removed from the queue, could not open the directory or could not save its record. |
 | `NO RECORD` | The server knows no deployment of this app, for example before the first one with this version of deployraft. |
 | `UNKNOWN` | The time of a scheduled job has passed, but it did not start. Check that the `at` service, `atd`, is running. |
 
@@ -176,10 +176,10 @@ With `--json`, standard output contains exactly one JSON object, also when the a
 | `result` | `success`, `scheduled`, `command_failed`, `config_error`, `connection_failed` or `unknown`. `status` adds `running`, `interrupted`, `not_started` and `no_record`. The exit status matches it, as in the table above. |
 | `retry_safe` | `true` only when the command certainly did not start. After a failed `status` or `logs` it is always `false`, because the deployment may be running. |
 | `message` | The result in words, with a hint what to do. |
-| `log_path` | The full log on your computer, or `null` when there is none, as always for `status`. |
+| `log_path` | The log on your computer, or `null` when there is none, as always for `status`. After a lost connection the full log is only on the server. |
 | `log_tail` | The last 50 lines printed by SSH and the command, at most 16 KB, or `null`. |
 
-`deployraft status APP --json` adds these fields, each `null` when it is not known:
+`deployraft status APP --json` adds these fields when the server has answered, each `null` when it is not known. A failed check leaves them out:
 
 | Field | Meaning |
 | --- | --- |

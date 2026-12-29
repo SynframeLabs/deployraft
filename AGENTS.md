@@ -51,7 +51,7 @@ The pull request that adds such a feature moves its rule to the lists above.
 Compatibility:
 
 - `deployraft APP` keeps deploying the app, and existing configuration files keep working. A change that breaks a command, option, configuration field or documented exit status is marked with `!` in the commit and described in the pull request.
-- The server needs only SSH and `/bin/sh` on Linux, and `at` for scheduling. The remote script, `src/remote.sh`, uses POSIX shell, not bash. A new version has to read the records of the older ones. A feature that needs more is optional and says what is missing before the deployment starts.
+- The server needs only SSH, `/bin/sh` and `/proc` on Linux, and `at` for scheduling. The remote script, `src/remote.sh`, uses POSIX shell, not bash. A new version has to read the records of the older ones. A feature that needs more is optional and says what is missing before the deployment starts.
 - The tool itself runs on Linux.
 
 Code:

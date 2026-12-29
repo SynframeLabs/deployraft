@@ -218,7 +218,13 @@ impl Report {
         self.print_tail(&mut stderr)?;
 
         if let Some(path) = &self.log_path {
-            writeln!(stderr, "\nFull log: {path}")?;
+            let label = if self.result == Outcome::Unknown {
+                "Log until the connection ended"
+            } else {
+                "Full log"
+            };
+
+            writeln!(stderr, "\n{label}: {path}")?;
         }
 
         Ok(())
@@ -1440,6 +1446,10 @@ fn describe(record: &Record, target: &Target) -> (Outcome, String) {
                 "directory" => format!(
                     "the scheduled deployment of {app_name} did not start {ago}, because the directory {directory} could not be opened"
                 ),
+                "record" => format!(
+                    "the deployment of {app_name} scheduled {ago} did not start, because its record could not be saved in the home directory of {} on the server. Check its permissions and the free disk space",
+                    target.server.user
+                ),
                 "queue" => format!(
                     "the deployment of {app_name} scheduled {ago} did not start, because its job is no longer in the at queue of the server"
                 ),
@@ -1531,7 +1541,7 @@ fn interpret(
         ),
         (Stage::Refused(reason), _) if reason == "system" => (
             Outcome::ConfigError,
-            "the server has no /proc. deployraft deploys only to Linux servers. Nothing was started"
+            "the account cannot read /proc on the server, for example because it is limited to a chroot. deployraft needs it to tell whether a deployment is running. Nothing was started"
                 .into(),
         ),
         (Stage::Refused(reason), _) if reason == "record" => (
