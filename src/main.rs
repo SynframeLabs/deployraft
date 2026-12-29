@@ -761,7 +761,7 @@ fn remote_script(app: &App) -> String {
     let refuse = |reason: &str| format!("{{ echo '{REFUSED}{reason}' >&2; exit 1; }}");
     // The shell's own message is hidden, because bash quotes the command, which may contain secrets.
     let check_syntax = format!(
-        "/bin/sh -n -c {command} 2>/dev/null || {}",
+        "printf '%s\\n' {command} | /bin/sh -n 2>/dev/null || {}",
         refuse("syntax")
     );
 
@@ -1218,6 +1218,8 @@ mod tests {
             !ssh_command(&server, has_terminal)
                 .get_envs()
                 .any(|(name, value)| {
+            // Older dash and BusyBox run the command instead of checking it.
+            assert!(!script.contains("-n -c"), "{script}");
                     name == "SSH_ASKPASS_REQUIRE" && value.is_some_and(|value| value == "never")
                 })
         };
