@@ -347,6 +347,17 @@ fn schedules_a_job_that_leaves_a_record() {
         "{report}"
     );
 
+    // Another job, queued later for a later date.
+    let later = sandbox.records().join("1999999-1-1");
+    fs::create_dir(&later).unwrap();
+    fs::write(
+        later.join("scheduled"),
+        "job 15 at Fri Jan  1 02:00:00 2100\n",
+    )
+    .unwrap();
+    assert_eq!(status().1["scheduled_for"], "Thu Dec 31 02:00:00 2099");
+    fs::remove_dir_all(later).unwrap();
+
     let shell = fs::read_to_string(sandbox.home().join("shell")).unwrap();
     assert_eq!(shell, "/bin/sh\n");
 
@@ -421,7 +432,9 @@ fn a_scheduled_job_that_cannot_be_relied_on_is_not_called_waiting_or_safe() {
         .spawn()
         .unwrap();
     wait_until("the record of the job", || {
-        status()["result"] == "scheduled"
+        // The date is not known before at answers.
+        let report = status();
+        report["result"] == "scheduled" && report["scheduled_for"].is_null()
     });
     sleep(Duration::from_millis(300));
     kill("TERM", child.id());

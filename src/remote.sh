@@ -217,7 +217,8 @@ dr_inspect() {
 }
 
 # Finds the deployment to show: the one that is running, otherwise the one that ended last. It
-# does not have to be the one that started last, because two can overlap.
+# does not have to be the one that started last, because two can overlap. Sets dr_next to the
+# time of the first waiting job.
 dr_find() {
     dr_shown=
     dr_shown_state=
@@ -240,7 +241,12 @@ dr_find() {
         fi
 
         case $dr_action-$dr_state in
-            status-scheduled) dr_next=${dr_time:-an unknown time} ;;
+            status-scheduled)
+                if [ -n "$dr_time" ] && { [ -z "$dr_next" ] || [ "$dr_due" -lt "$dr_next_due" ]; }; then
+                    dr_next=$dr_time
+                    dr_next_due=$dr_due
+                fi
+                ;;
             logs-scheduled | logs-overdue | logs-not-started) continue ;;
         esac
 
