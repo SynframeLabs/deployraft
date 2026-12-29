@@ -11,10 +11,11 @@
 #   scheduled            instead of process while a job waits for its time: the answer of at
 #   finished-<number>-<exit status>-<end in Unix seconds>-<commit>
 #   interrupted-<number>
+#   late-<number>        next to scheduled, when the time of the job has passed
 #   not-started-<reason>
 # The numbers give the order in which deployments started and ended. The clock does not,
-# because it can be set back. An interrupted deployment cannot save anything, so it gets its
-# number from the next one that starts or ends.
+# because it can be set back. An interrupted deployment and a job that does not start on time
+# cannot save anything, so they get their number from the next one that starts or ends.
 # A result is saved by renaming process, because that needs no space on a full disk and
 # nobody can see it half done.
 
@@ -47,8 +48,8 @@ dr_alive() {
     dr_identify "$1" && [ "$dr_identity" = "$2" ]
 }
 
-# Sets dr_number to the next number, after giving one to each interrupted deployment. All of
-# them have the same length, so that the names of the records sort by it.
+# Sets dr_number to the next number, after giving one to each interrupted deployment and late
+# job. All of them have the same length, so that the names of the records sort by it.
 dr_count() {
     dr_number=1000000
 
@@ -65,13 +66,15 @@ dr_count() {
 
     dr_number=$((dr_number + 1))
 
-    for dr_process in "$dr_records"/[0-9]*/process; do
-        dr_inspect "${dr_process%/*}"
+    for dr_file in "$dr_records"/[0-9]*/process "$dr_records"/[0-9]*/scheduled; do
+        dr_unnumbered=${dr_file%/*}
+        dr_inspect "$dr_unnumbered"
 
-        if [ "$dr_state" = interrupted ] &&
-            mv "$dr_process" "${dr_process%/*}/interrupted-$dr_number" 2>/dev/null; then
-            dr_number=$((dr_number + 1))
-        fi
+        case $dr_state-$dr_order in
+            interrupted-9999999) mv "$dr_unnumbered/process" "$dr_unnumbered/interrupted-$dr_number" ;;
+            overdue-9999999) mkdir "$dr_unnumbered/late-$dr_number" ;;
+            *) false ;;
+        esac 2>/dev/null && dr_number=$((dr_number + 1))
     done
 }
 
@@ -148,7 +151,7 @@ dr_follow() {
 # Sets dr_state and the details of a record.
 dr_inspect() {
     dr_state=interrupted
-    # Without a number it was interrupted after everything that has one.
+    # Without a number it was interrupted or late after everything that has one.
     dr_order=9999999
     dr_requested=${1##*/}
     dr_created=${dr_requested%%-*}
@@ -212,6 +215,11 @@ dr_inspect() {
         elif [ "$(date +%s)" -gt $((dr_due + 300)) ]; then
             dr_state=overdue
             dr_reason=${dr_time:-an unknown time}
+            dr_order=9999999
+
+            for dr_file in "$1"/late-[0-9]*; do
+                [ ! -e "$dr_file" ] || dr_order=${dr_file##*-}
+            done
         fi
     fi
 }
@@ -224,6 +232,7 @@ dr_find() {
     dr_shown_state=
     dr_shown_order=0
     dr_next=
+    dr_next_state=
     set -- "$dr_records"/[0-9]*
 
     # Nothing has matched. A missing file is not enough, because a job that starts gives its
@@ -241,10 +250,11 @@ dr_find() {
         fi
 
         case $dr_action-$dr_state in
-            status-scheduled)
+            status-scheduled | status-overdue)
                 if [ -n "$dr_time" ] && { [ -z "$dr_next" ] || [ "$dr_due" -lt "$dr_next_due" ]; }; then
                     dr_next=$dr_time
                     dr_next_due=$dr_due
+                    dr_next_state=$dr_state
                 fi
                 ;;
             logs-scheduled | logs-overdue | logs-not-started) continue ;;
@@ -284,6 +294,7 @@ if [ -n "$dr_pending" ]; then
             rm "$dr_record/scheduled"
     }; then
         mv "$dr_waiting/scheduled" "$dr_waiting/not-started-record"
+        mv "$dr_waiting" "$dr_record"
         exit 1
     fi
 
@@ -322,6 +333,7 @@ if [ "$dr_action" != deploy ]; then
     dr_print commit "$dr_revision"
     dr_print reason "$dr_reason"
     dr_print scheduled "$dr_next"
+    dr_print scheduled-state "$dr_next_state"
     echo "deployraft: log"
 
     case $dr_action-$dr_state in

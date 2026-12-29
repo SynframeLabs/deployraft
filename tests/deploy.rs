@@ -391,9 +391,11 @@ fn schedules_a_job_that_leaves_a_record() {
         assert!(!sandbox.home().join("start").exists());
     }
 
-    // The job cannot save its record.
+    // The job cannot save its record, after another deployment has ended.
     deploy("0");
     fs::create_dir(newest_record(&sandbox).join("process")).unwrap();
+    sandbox.deploy(&sandbox.app("true"), &[], &[]);
+    assert_eq!(status().1["result"], "success");
     assert!(!run_job());
     let (_, report) = status();
     assert_eq!(report["result"], "not_started", "{report}");
@@ -441,13 +443,14 @@ fn a_scheduled_job_that_cannot_be_relied_on_is_not_called_waiting_or_safe() {
     assert_eq!(child.wait().unwrap().code(), Some(4));
     wait_until("at to refuse the job", || status()["result"] == "no_record");
 
-    // The service that runs the jobs does not work.
-    let late = [
-        ("PATH", path.as_str()),
-        ("FAKE_AT", "0"),
-        ("FAKE_AT_DATE", "Tue Dec 29 02:00:00 2020"),
-    ];
-    sandbox.deploy(&app, &[], &late);
+    // The service that runs the jobs does not work. Another deployment ends before the time of
+    // the job, and one after it.
+    let accepted = [("PATH", path.as_str()), ("FAKE_AT", "0")];
+    sandbox.deploy(&app, &[], &accepted);
+    let job = newest_record(&sandbox).join("scheduled");
+    sandbox.deploy(&sandbox.app("true"), &[], &[]);
+    assert_eq!(status()["result"], "success");
+    fs::write(&job, "job 5 at Tue Dec 29 02:00:00 2020\n").unwrap();
     let report = status();
     assert_eq!(report["result"], "unknown", "{report}");
     assert_eq!(report["retry_safe"], false, "{report}");
@@ -455,6 +458,15 @@ fn a_scheduled_job_that_cannot_be_relied_on_is_not_called_waiting_or_safe() {
     assert!(
         report["message"].as_str().unwrap().contains("atd"),
         "{report}"
+    );
+
+    sandbox.deploy(&sandbox.app("true"), &[], &[("PATH", &path)]);
+    let output = sandbox.check(&["status", "api"], &[("PATH", &path)]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("SUCCESS: "), "{text}");
+    assert!(
+        text.contains("Next scheduled: Tue Dec 29 02:00:00 2020 (server time), late"),
+        "{text}"
     );
 }
 

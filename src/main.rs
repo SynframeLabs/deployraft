@@ -246,7 +246,13 @@ impl Report {
         }
 
         if let Some(time) = &record.scheduled_for {
-            writeln!(output, "Next scheduled: {time} (server time)")?;
+            write!(output, "Next scheduled: {time} (server time)")?;
+
+            if record.is_late {
+                write!(output, ", late, but it can still start")?;
+            }
+
+            writeln!(output)?;
         }
 
         if matches!(self.result, Outcome::CommandFailed | Outcome::Interrupted) {
@@ -282,6 +288,8 @@ struct Record {
     exit_status: Option<i32>,
     commit: Option<String>,
     scheduled_for: Option<String>,
+    #[serde(skip)]
+    is_late: bool,
 }
 
 impl Record {
@@ -304,6 +312,7 @@ impl Record {
             "exit" => self.exit_status = value.parse().ok(),
             "commit" => self.commit = Some(value.into()),
             "scheduled" => self.scheduled_for = Some(value.into()),
+            "scheduled-state" => self.is_late = value == "overdue",
             _ => {}
         }
     }
@@ -1447,7 +1456,7 @@ fn describe(record: &Record, target: &Target) -> (Outcome, String) {
                     "the scheduled deployment of {app_name} did not start {ago}, because the directory {directory} could not be opened"
                 ),
                 "record" => format!(
-                    "the deployment of {app_name} scheduled {ago} did not start, because its record could not be saved in the home directory of {} on the server. Check its permissions and the free disk space",
+                    "the scheduled deployment of {app_name} did not start {ago}, because its record could not be saved in the home directory of {} on the server. Check its permissions and the free disk space",
                     target.server.user
                 ),
                 "queue" => format!(

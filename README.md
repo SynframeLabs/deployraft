@@ -186,7 +186,7 @@ With `--json`, standard output contains exactly one JSON object, also when the a
 | `started_at`, `finished_at` | Start and end in Unix seconds, by the clock of the server. |
 | `exit_status` | The exit status of the command. |
 | `commit` | The commit in the app directory after the command ended, when it is a git repository. |
-| `scheduled_for` | The date of the next scheduled job, as `at` prints it, in the server's timezone. |
+| `scheduled_for` | The date of the next scheduled job, as `at` prints it, in the server's timezone. A date in the past means that the job is late and can still start. |
 
 `logs` prints only text. `deployraft apps --json` prints `{"apps": [...]}`, each with `name`, `server`, `directory` and `at`, which is `null` when the app is not scheduled. A problem with the configuration is reported in the format above.
 
