@@ -1,4 +1,4 @@
-# Runs on the server in /bin/sh. remote_script() in main.rs puts the values from the
+# Runs on the server in /bin/sh. remote_command() in main.rs puts the values from the
 # configuration before this file and removes the comments.
 #
 # Every variable starts with dr_, because assigning a variable that the server exports
