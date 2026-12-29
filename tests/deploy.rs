@@ -541,8 +541,6 @@ fn tells_how_the_last_deployment_ended() {
             (result != "interrupted").then_some(40),
             "{report}"
         );
-        // Records are ordered by whole seconds.
-        sleep(Duration::from_millis(1100));
     }
 
     // Another process has the number of the one that ran the command, as after a restart.
@@ -609,22 +607,46 @@ fn a_failed_check_never_calls_a_retry_safe() {
 }
 
 #[test]
+fn shows_the_deployment_that_ended_last() {
+    let sandbox = Sandbox::new("order");
+
+    // An older one, from before the clock of the server was set back.
+    let old = sandbox.records().join("1000001-9999999999-1");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("finished-1000002-0-9999999999-"), "").unwrap();
+    fs::write(old.join("log"), "old").unwrap();
+    assert_eq!(sandbox.status()["log_tail"], "old");
+
+    let mut first = sandbox.start_waiting(&[]);
+    let second = sandbox.deploy(&sandbox.app("echo second; exit 3"), &[], &[]);
+    assert_eq!(second.status.code(), Some(1));
+    assert_eq!(sandbox.status()["result"], "running");
+
+    sandbox.finish();
+    first.wait().unwrap();
+    assert_eq!(sandbox.status()["log_tail"], "first\nlast");
+
+    sandbox.deploy(&sandbox.app("echo third; exit 3"), &[], &[]);
+    assert_eq!(sandbox.status()["log_tail"], "third");
+}
+
+#[test]
 fn keeps_records_private_and_limits_their_number() {
     let sandbox = Sandbox::new("records");
     let old = |number: u32| {
         sandbox
             .records()
-            .join(format!("{}-1", 1_700_000_000 + number))
+            .join(format!("{}-1700000000-1", 1_000_000 + number))
     };
 
     for number in 0..55 {
         fs::create_dir_all(old(number)).unwrap();
-        fs::write(old(number).join("finished-0-1700000000-"), "").unwrap();
+        fs::write(old(number).join("finished-1000000-0-1700000000-"), "").unwrap();
     }
 
     // A job that still waits is kept however old its record is.
     fs::rename(
-        old(0).join("finished-0-1700000000-"),
+        old(0).join("finished-1000000-0-1700000000-"),
         old(0).join("scheduled"),
     )
     .unwrap();

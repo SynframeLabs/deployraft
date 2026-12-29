@@ -4,12 +4,15 @@
 # Every variable starts with dr_, because assigning a variable that the server exports
 # would change it for the deployment command too.
 #
-# The record of a deployment is a directory named <start in Unix seconds>-<process number>:
+# The record of a deployment is a directory named
+# <number>-<start in Unix seconds>-<process number>:
 #   log                  everything the command printed
 #   process              the process that runs the command, until the result is known
 #   scheduled            instead of process while a job waits for its time: the answer of at
-#   finished-<exit status>-<end in Unix seconds>-<commit>
+#   finished-<number>-<exit status>-<end in Unix seconds>-<commit>
 #   not-started-<reason>
+# The numbers give the order in which deployments started and ended. The clock does not,
+# because it can be set back.
 # A result is saved by renaming process, because that needs no space on a full disk and
 # nobody can see it half done.
 
@@ -42,11 +45,29 @@ dr_alive() {
     dr_identify "$1" && [ "$dr_identity" = "$2" ]
 }
 
+# Sets dr_number to the next number. All of them have the same length, so that the names of the
+# records sort by it.
+dr_count() {
+    dr_number=1000000
+
+    for dr_file in "$dr_records"/[0-9]* "$dr_records"/[0-9]*/finished-*; do
+        dr_name=${dr_file##*/}
+        dr_name=${dr_name#finished-}
+        dr_name=${dr_name%%-*}
+
+        case $dr_name in
+            *[!0-9]*) ;;
+            *) [ "$dr_name" -le "$dr_number" ] || dr_number=$dr_name ;;
+        esac
+    done
+
+    dr_number=$((dr_number + 1))
+}
+
 # Creates the record under a temporary name, so that an unfinished one is never read.
 dr_create() {
-    # shortcut: the order of the records depends on the clock, so one that was set back puts a
-    # new record before older ones, number the records when that happens.
-    dr_id=$(date +%s)-$$
+    dr_count
+    dr_id=$dr_number-$(date +%s)-$$
     dr_record=$dr_records/$dr_id
     dr_new=$dr_records/.new-$dr_id
 
@@ -79,7 +100,8 @@ dr_run() {
 
 dr_save() {
     dr_commit=$( (cd -- "$dr_directory" && git rev-parse --verify HEAD) 2>/dev/null)
-    mv "$dr_record/process" "$dr_record/finished-$dr_exit-$(date +%s)-$dr_commit"
+    dr_count
+    mv "$dr_record/process" "$dr_record/finished-$dr_number-$dr_exit-$(date +%s)-$dr_commit"
 
     # Keeps the last 50 records.
     set -- "$dr_records"/[0-9]*
@@ -115,6 +137,10 @@ dr_follow() {
 # Sets dr_state and the details of a record.
 dr_inspect() {
     dr_state=interrupted
+    dr_order=${1##*/}
+    dr_requested=${dr_order#*-}
+    dr_requested=${dr_requested%-*}
+    dr_order=${dr_order%%-*}
     dr_result=
     dr_finished=
     dr_revision=
@@ -136,6 +162,8 @@ dr_inspect() {
             finished-*)
                 dr_state=finished
                 dr_name=${dr_name#finished-}
+                dr_order=${dr_name%%-*}
+                dr_name=${dr_name#*-}
                 dr_result=${dr_name%%-*}
                 dr_name=${dr_name#*-}
                 dr_finished=${dr_name%%-*}
@@ -155,10 +183,7 @@ dr_inspect() {
         dr_time=${dr_time#* }
 
         # A job starts within a day. BusyBox cannot read the date that at prints.
-        dr_due=$(date -d "${dr_time:-unknown}" +%s 2>/dev/null) || {
-            dr_due=${1##*/}
-            dr_due=$((${dr_due%-*} + 90000))
-        }
+        dr_due=$(date -d "${dr_time:-unknown}" +%s 2>/dev/null) || dr_due=$((dr_requested + 90000))
 
         # shortcut: without the number a job that left the queue counts as waiting for up to 25
         # hours, read it in another way when a server with a different at has to be supported.
@@ -173,10 +198,12 @@ dr_inspect() {
     fi
 }
 
-# Finds the deployment to show: the one that is running, otherwise the newest.
+# Finds the deployment to show: the one that is running, otherwise the one that ended last. It
+# does not have to be the one that started last, because two can overlap.
 dr_find() {
     dr_shown=
     dr_shown_state=
+    dr_shown_order=0
     dr_next=
     set -- "$dr_records"/[0-9]*
 
@@ -199,9 +226,11 @@ dr_find() {
             logs-scheduled | logs-overdue | logs-not-started) continue ;;
         esac
 
-        if [ "$dr_state" = running ] || [ "$dr_shown_state" != running ]; then
+        if [ "$dr_state" = running ] ||
+            { [ "$dr_shown_state" != running ] && [ "$dr_order" -gt "$dr_shown_order" ]; }; then
             dr_shown=$dr_candidate
             dr_shown_state=$dr_state
+            dr_shown_order=$dr_order
         fi
     done
 }
@@ -220,11 +249,13 @@ dr_print_time() {
 
 if [ -n "$dr_pending" ]; then
     # The job of at. It does not run the command when it cannot take over its record.
-    dr_record=$dr_records/$(date +%s)-$$
+    dr_waiting=$dr_records/$dr_pending
+    dr_count
+    dr_record=$dr_records/$dr_number-$(date +%s)-$$
 
     dr_identify $$ &&
-        (umask 077 && echo "$$ $dr_identity" >"$dr_records/$dr_pending/process") &&
-        mv "$dr_records/$dr_pending" "$dr_record" &&
+        (umask 077 && echo "$$ $dr_identity" >"$dr_waiting/process") &&
+        mv "$dr_waiting" "$dr_record" &&
         rm "$dr_record/scheduled" || exit 1
 
     if cd -- "$dr_directory" 2>>"$dr_record/log"; then
@@ -254,10 +285,9 @@ if [ "$dr_action" != deploy ]; then
         exit
     fi
 
-    dr_shown=${dr_shown##*/}
     dr_print state "$dr_state"
     dr_print now "$(date +%s)"
-    dr_print_time started "${dr_shown%-*}"
+    dr_print_time started "$dr_requested"
     dr_print_time finished "$dr_finished"
     dr_print exit "$dr_result"
     dr_print commit "$dr_revision"
@@ -268,8 +298,8 @@ if [ "$dr_action" != deploy ]; then
     case $dr_action-$dr_state in
         # The log is empty, and the record can get a new name at any moment.
         status-scheduled | status-overdue) ;;
-        status-*) tail -c 16384 "$dr_records/$dr_shown/log" ;;
-        *) cat "$dr_records/$dr_shown/log" ;;
+        status-*) tail -c 16384 "$dr_shown/log" ;;
+        *) cat "$dr_shown/log" ;;
     esac
 
     exit

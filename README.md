@@ -143,7 +143,7 @@ Commit: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 | `UNKNOWN` | The time of a scheduled job has passed, but it did not start. Check that the `at` service, `atd`, is running. |
 
 - **Ctrl+C does not stop a deployment.** To stop it, end its processes on the server.
-- **Do not start it again before checking its state.** Nothing stops two deployments of the same app from running at the same time.
+- **Do not start it again before checking its state.** Nothing stops two deployments of the same app from running at the same time. `status` and `logs` then show one that is still running, and later the one that ended last.
 - **A forwarded SSH agent is gone after a disconnection.** A later `git pull` then fails, use a deploy key on the server.
 - **`INTERRUPTED` after every disconnection** means that the server ends all processes of a user who logs out, `KillUserProcesses=yes` in systemd. Ask its administrator to add your account to `KillExcludeUsers=` in `/etc/systemd/logind.conf`, for example `KillExcludeUsers=root deploy`, and to restart `systemd-logind`. Until then stay connected or schedule the deployment.
 
