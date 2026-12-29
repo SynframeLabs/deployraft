@@ -115,7 +115,9 @@ impl Sandbox {
 
     /// Starts a deployment that prints a line and waits until `finish` is called.
     fn start_waiting(&self, options: &[&str]) -> Child {
-        let app = self.app("echo first; until [ -e finish ]; do sleep 0.1; done; echo last");
+        let app = self.app(
+            "echo first; for file in more last; do until [ -e $file ]; do sleep 0.1; done; echo $file; done",
+        );
         let child = self
             .command(&app, &[options, &["deploy", "api"]].concat(), &[])
             .stdout(Stdio::piped())
@@ -128,8 +130,14 @@ impl Sandbox {
         child
     }
 
+    /// Lets the waiting deployment print its next line, "more" and then "last".
+    fn print(&self, line: &str) {
+        fs::write(self.app_directory().join(line), "").unwrap();
+    }
+
     fn finish(&self) {
-        fs::write(self.app_directory().join("finish"), "").unwrap();
+        self.print("more");
+        self.print("last");
         wait_until("the deployment to end", || {
             self.status()["result"] != "running"
         });
@@ -456,7 +464,7 @@ fn a_deployment_survives_the_end_of_the_connection() {
             "lost" => kill("TERM", ssh_process(child.id())),
             "closed" => {
                 drop(child.stdout.take());
-                fs::write(sandbox.app_directory().join("finish"), "").unwrap();
+                sandbox.print("more");
             }
             signal => kill(signal, child.id()),
         }
@@ -479,9 +487,7 @@ fn a_deployment_survives_the_end_of_the_connection() {
             "{event}: {error}"
         );
 
-        if event != "closed" {
-            assert_eq!(sandbox.status()["result"], "running", "{event}");
-        }
+        assert_eq!(sandbox.status()["result"], "running", "{event}");
 
         sandbox.finish();
         let report = sandbox.status();
@@ -490,7 +496,7 @@ fn a_deployment_survives_the_end_of_the_connection() {
         assert_eq!(report["result"], "success", "{event}: {report}");
         assert_eq!(
             String::from_utf8_lossy(&logs.stdout),
-            "first\nlast\n",
+            "first\nmore\nlast\n",
             "{event}"
         );
         assert!(!sandbox.app_directory().join("started").exists());
@@ -635,7 +641,7 @@ fn shows_the_deployment_that_ended_last() {
 
     sandbox.finish();
     first.wait().unwrap();
-    assert_eq!(sandbox.status()["log_tail"], "first\nlast");
+    assert_eq!(sandbox.status()["log_tail"], "first\nmore\nlast");
 
     sandbox.deploy(&sandbox.app("echo third; exit 3"), &[], &[]);
     assert_eq!(sandbox.status()["log_tail"], "third");
