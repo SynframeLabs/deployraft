@@ -83,7 +83,8 @@ dr_count() {
 }
 
 # Takes the lock of the group and the one of the app. Otherwise sets dr_denied to the reason:
-# record, busy-<start>-<app> or interrupted-<start>-<app>, with the deployment that is in the way.
+# record, hardlink, or busy-<start>-<app> and interrupted-<start>-<app> with the deployment that is
+# in the way.
 # A deployment that is only being scheduled takes no lock, its job does it when it starts.
 # The group comes first, so that a refusal does not name an app that is about to be refused too.
 dr_lock() {
@@ -110,7 +111,10 @@ dr_take() {
         done
 
         # Nobody else has the number that could not be taken, so it is not possible here at all.
-        [ "$dr_last" != "$dr_failed" ] || return 1
+        if [ "$dr_last" = "$dr_failed" ]; then
+            dr_denied=hardlink
+            return 1
+        fi
 
         dr_check "$1/$dr_last"
 

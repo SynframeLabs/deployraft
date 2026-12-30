@@ -1657,6 +1657,10 @@ fn describe(record: &Record, target: &Target) -> (Outcome, String) {
                     "the scheduled deployment of {app_name} did not start {ago}, because its record could not be saved in the home directory of {} on the server. Check its permissions and the free disk space",
                     target.server.user
                 ),
+                "hardlink" => format!(
+                    "the scheduled deployment of {app_name} did not start {ago}, because {}",
+                    no_hard_link(target.server)
+                ),
                 "queue" => format!(
                     "the deployment of {app_name} scheduled {ago} did not start, because its job is no longer in the at queue of the server"
                 ),
@@ -1687,6 +1691,13 @@ fn describe(record: &Record, target: &Target) -> (Outcome, String) {
             "the server gave an answer that this version of deployraft does not understand".into(),
         ),
     }
+}
+
+fn no_hard_link(server: &Server) -> String {
+    format!(
+        "deployraft cannot create a hard link in the home directory of {} on the server, which it needs to stop two deployments from running at the same time. The file system may not support hard links, or the disk may be full",
+        server.user
+    )
 }
 
 fn time_ago(seconds: u64) -> String {
@@ -1762,6 +1773,10 @@ fn interpret(
             Outcome::ConfigError,
             "the account cannot read /proc on the server, for example because it is limited to a chroot. deployraft needs it to tell whether a deployment is running. Nothing was started"
                 .into(),
+        ),
+        (Stage::Refused(reason), _) if reason == "hardlink" => (
+            Outcome::ConfigError,
+            format!("{}. Nothing was started", no_hard_link(server)),
         ),
         (Stage::Refused(reason), _) if reason == "record" => (
             Outcome::ConfigError,

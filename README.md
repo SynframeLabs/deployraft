@@ -11,7 +11,7 @@ $ deployraft api-nightly      # queue the API deploy for 02:00 server time
 
 A deployment goes on when the connection is lost, and its result and log wait for you on the server. A second one of the same app cannot start in the meantime.
 
-No agent on the server: it only needs SSH, `/bin/sh`, `/proc`, a home directory the account can write to and, for scheduling, `at`.
+No agent on the server: it only needs SSH, `/bin/sh`, `/proc`, a home directory the account can write to, with support for hard links, and, for scheduling, `at`.
 
 ## Installation
 
@@ -139,7 +139,7 @@ Commit: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 | `SUCCESS`, `FAILURE` | The command ended, with this result. |
 | `INTERRUPTED` | The deployment stopped before it saved a result, for example because the server restarted. Some steps may have run, check the server. |
 | `SCHEDULED` | The job waits in the `at` queue. |
-| `NOT STARTED` | The connection was lost just before the start, or the scheduled job was removed from the queue, could not open the directory, could not save its record, or found another deployment running or interrupted. |
+| `NOT STARTED` | The connection was lost just before the start, or the scheduled job was removed from the queue, could not open the directory, could not save its record or its lock, or found another deployment running or interrupted. |
 | `NO RECORD` | The server knows no deployment of this app, for example before the first one with this version of deployraft. |
 | `UNKNOWN` | The time of a scheduled job has passed, but it did not start. Check that the `at` service, `atd`, is running. |
 

@@ -968,6 +968,25 @@ fn starts_nothing_without_a_place_for_the_record() {
         "{report}"
     );
     assert!(!sandbox.app_directory().join("started").exists());
+
+    // The same as with a file system that has no hard links.
+    let sandbox = Sandbox::new("no_links");
+    let path = sandbox.path(&[FAKE_SSH, FAKE_AT]);
+    let environment = [("PATH", path.as_str()), ("FAKE_AT", "0")];
+    let app = sandbox.app(": > started");
+    fs::remove_file(sandbox.root.join("tools/ln")).unwrap();
+
+    let output = sandbox.deploy(&app, &["--json"], &[]);
+    let report = json(&output);
+    assert_eq!(output.status.code(), Some(2), "{report}");
+    assert!(report.to_string().contains("hard link"), "{report}");
+
+    sandbox.deploy(&(app + "at = \"02:00\"\n"), &[], &environment);
+    assert!(!sandbox.run_job(&path));
+    let report = sandbox.status();
+    assert_eq!(report["result"], "not_started", "{report}");
+    assert!(report.to_string().contains("hard link"), "{report}");
+    assert!(!sandbox.app_directory().join("started").exists());
 }
 
 #[test]
