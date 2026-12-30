@@ -28,6 +28,9 @@ Commands that change the server:
 Options:
   --config PATH  Configuration file (default: ~/.config/deployraft/config.toml)
   --verbose      Print progress, output and the full command (may expose secrets)
+  --ignore-interrupted
+                 With deploy, run although the last deployment was interrupted. Check the
+                 server first
   --json         Print the result as one JSON object, progress goes to standard error.
                  Not for logs
   --             End options and commands, the next argument is APP
@@ -41,9 +44,11 @@ Exit status of deploy, and of status for the last deployment:
      not start
   2  Wrong arguments, configuration or setup. deploy started nothing
   3  Cannot connect or log in to the server. deploy started nothing
-  4  Unknown result, check it with status before running the deployment again. For status
-     also: the server has no record of a deployment
-  5  status only: the deployment is running or waits for its time
+  4  Unknown result, check it with status before running the deployment again. deploy also
+     started nothing when the last deployment was interrupted. For status also: the server
+     has no record of a deployment
+  5  The deployment is running or waits for its time. For deploy: another deployment of APP or
+     of its group is running, nothing was started
   Any other status means that deployraft was interrupted, for example 130 after Ctrl+C.
   Treat it like 4
 
@@ -62,6 +67,8 @@ const INTERRUPTED: &str = "deployraft: interrupted";
 const DETAIL: &str = "deployraft: ";
 const LOG_START: &str = "deployraft: log";
 
+const SCHEDULE_AGAIN: &str =
+    "It will not start later on its own, schedule it again if you still need it";
 const LOG_TAIL_LINES: usize = 50;
 const LOG_TAIL_BYTES: u64 = 16 * 1024;
 
@@ -99,6 +106,7 @@ struct App {
     directory: String,
     command: String,
     at: Option<String>,
+    group: Option<String>,
 }
 
 fn default_port() -> u16 {
@@ -121,6 +129,7 @@ struct Arguments {
     config_path: Option<PathBuf>,
     verbose: bool,
     json: bool,
+    ignore_interrupted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -132,9 +141,12 @@ enum Outcome {
     ConfigError,
     ConnectionFailed,
     Unknown,
+    // Another deployment is running. Only in the answer to deploy.
+    Busy,
+    // Also in the answer to deploy, when the last deployment was interrupted.
+    Interrupted,
     // Only in the answer to status.
     Running,
-    Interrupted,
     NotStarted,
     NoRecord,
 }
@@ -147,7 +159,7 @@ impl Outcome {
             Outcome::ConfigError => 2,
             Outcome::ConnectionFailed => 3,
             Outcome::Unknown | Outcome::Interrupted | Outcome::NoRecord => 4,
-            Outcome::Running => 5,
+            Outcome::Busy | Outcome::Running => 5,
         }
     }
 
@@ -155,7 +167,7 @@ impl Outcome {
     fn retry_safe(self) -> bool {
         matches!(
             self,
-            Outcome::ConfigError | Outcome::ConnectionFailed | Outcome::NotStarted
+            Outcome::ConfigError | Outcome::ConnectionFailed | Outcome::Busy | Outcome::NotStarted
         )
     }
 
@@ -165,6 +177,7 @@ impl Outcome {
             Outcome::Scheduled => "SCHEDULED",
             Outcome::CommandFailed | Outcome::ConfigError | Outcome::ConnectionFailed => "FAILURE",
             Outcome::Unknown => "UNKNOWN",
+            Outcome::Busy => "BUSY",
             Outcome::Running => "RUNNING",
             Outcome::Interrupted => "INTERRUPTED",
             Outcome::NotStarted => "NOT STARTED",
@@ -217,7 +230,10 @@ impl Report {
         writeln!(stderr, "{}: {}", self.result.label(), self.message)?;
         self.print_tail(&mut stderr)?;
 
-        if let Some(path) = &self.log_path {
+        // After a refusal the log has nothing more to say, and the message is about another one.
+        let is_refused = matches!(self.result, Outcome::Busy | Outcome::Interrupted);
+
+        if let (Some(path), false) = (&self.log_path, is_refused) {
             let label = if self.result == Outcome::Unknown {
                 "Log until the connection ended"
             } else {
@@ -290,6 +306,9 @@ struct Record {
     scheduled_for: Option<String>,
     #[serde(skip)]
     is_late: bool,
+    // The time of a job that did not start, because the deployment shown here was running.
+    #[serde(skip)]
+    blocked_at: Option<u64>,
 }
 
 impl Record {
@@ -313,6 +332,7 @@ impl Record {
             "commit" => self.commit = Some(value.into()),
             "scheduled" => self.scheduled_for = Some(value.into()),
             "scheduled-state" => self.is_late = value == "overdue",
+            "blocked" => self.blocked_at = value.parse().ok(),
             _ => {}
         }
     }
@@ -509,6 +529,7 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
     let mut config_path = None;
     let mut verbose = false;
     let mut json = false;
+    let mut ignore_interrupted = false;
     let mut parse_options = true;
 
     while let Some(arg) = args.next() {
@@ -518,6 +539,7 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
                 config_path,
                 verbose,
                 json,
+                ignore_interrupted,
             });
         }
 
@@ -531,6 +553,8 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
             verbose = true;
         } else if parse_options && arg == "--json" {
             json = true;
+        } else if parse_options && arg == "--ignore-interrupted" {
+            ignore_interrupted = true;
         } else if parse_options && arg.to_string_lossy().starts_with('-') {
             return Err(format!("unknown option: {}", arg.to_string_lossy()));
         } else if parse_options
@@ -570,11 +594,16 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
         _ => Action::Deploy(app_names),
     };
 
+    if ignore_interrupted && !matches!(action, Action::Deploy(_)) {
+        return Err("--ignore-interrupted works only with deploy".into());
+    }
+
     Ok(Arguments {
         action,
         config_path,
         verbose,
         json,
+        ignore_interrupted,
     })
 }
 
@@ -625,7 +654,13 @@ fn run(args: Vec<OsString>) -> Result<Option<Report>, Box<dyn Error>> {
         }
         Action::Deploy(app_names) => {
             let target = find_target(&config, given_path, &app_names)?;
-            run_deployment(&target, arguments.verbose, arguments.json).map(Some)
+            run_deployment(
+                &target,
+                arguments.verbose,
+                arguments.json,
+                arguments.ignore_interrupted,
+            )
+            .map(Some)
         }
         Action::Status(app_names) => {
             show_status(&find_target(&config, given_path, &app_names)?).map(Some)
@@ -694,6 +729,7 @@ fn list_apps(config: &Config, config_path: &Path, output: &mut impl Write) -> io
 }
 
 struct Target<'a> {
+    config: &'a Config,
     // Only when it was given with --config.
     config_path: Option<&'a Path>,
     app_name: &'a str,
@@ -715,6 +751,7 @@ fn find_target<'a>(
     validate(server, app)?;
 
     Ok(Target {
+        config,
         config_path,
         app_name,
         app,
@@ -744,7 +781,12 @@ fn find_app<'a>(config: &'a Config, app_names: &'a [String]) -> Result<(&'a str,
     Ok((app_name, app))
 }
 
-fn run_deployment(target: &Target, verbose: bool, json: bool) -> Result<Report, Box<dyn Error>> {
+fn run_deployment(
+    target: &Target,
+    verbose: bool,
+    json: bool,
+    ignore_interrupted: bool,
+) -> Result<Report, Box<dyn Error>> {
     let progress = match (verbose, json) {
         (false, _) => Progress::Hidden,
         (true, false) => Progress::Stdout,
@@ -757,7 +799,7 @@ fn run_deployment(target: &Target, verbose: bool, json: bool) -> Result<Report, 
         .map_err(|error| format!("cannot write the output or the log: {error}").into())
         .and_then(|start| {
             output_start = Some(start);
-            deploy(target, &log)
+            deploy(target, ignore_interrupted, &log)
         });
     let (outcome, message) = result.unwrap_or_else(|error| {
         (
@@ -870,6 +912,8 @@ fn validate(server: &Server, app: &App) -> Result<(), String> {
         ("server", app.server.as_str()),
         ("directory", app.directory.as_str()),
         ("command", app.command.as_str()),
+        // Without a group there is nothing to check.
+        ("group", app.group.as_deref().unwrap_or("none")),
     ] {
         if value.trim().is_empty() || value.contains('\0') {
             return Err(format!("{name} must be nonempty and contain no NUL bytes"));
@@ -944,7 +988,7 @@ fn shell_quote(value: &str) -> String {
 /// For a deployment the script waits for a line on standard input before it starts the command.
 /// Without that line nothing starts, so a connection lost earlier is safe to retry.
 /// A one-way message from the server could get lost after the command has already started.
-fn remote_command(action: &str, app_name: &str, app: &App) -> String {
+fn remote_command(action: &str, app_name: &str, app: &App, ignore_interrupted: bool) -> String {
     // Only a deployment needs the command, which may contain secrets.
     let (directory, command, at) = match action {
         "deploy" => (
@@ -956,10 +1000,18 @@ fn remote_command(action: &str, app_name: &str, app: &App) -> String {
     };
     let values = [
         ("action", action),
-        ("app", &record_name(app_name)),
+        ("app", &server_name(app_name)),
+        (
+            "group",
+            &server_name(app.group.as_deref().unwrap_or_default()),
+        ),
         ("directory", directory),
         ("command", command),
         ("at", at),
+        (
+            "ignore_interrupted",
+            if ignore_interrupted { "yes" } else { "" },
+        ),
     ];
     let mut script: String = values
         .iter()
@@ -994,15 +1046,124 @@ fn remote_command(action: &str, app_name: &str, app: &App) -> String {
     format!("/bin/sh -c {}", shell_quote(&start))
 }
 
-/// The name of the directory with the records, different for every app.
-fn record_name(app_name: &str) -> String {
-    app_name
-        .bytes()
+/// The name of an app or a group on the server, where it is a part of file names. It is
+/// different for every name.
+fn server_name(name: &str) -> String {
+    name.bytes()
         .map(|byte| match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => char::from(byte).to_string(),
             _ => format!("%{byte:02X}"),
         })
         .collect()
+}
+
+/// Turns the result of `server_name` back into the name.
+fn local_name(server_name: &str) -> String {
+    let mut parts = server_name.split('%');
+    let mut name = parts.next().unwrap_or_default().as_bytes().to_vec();
+
+    for part in parts {
+        let (code, rest) = part.split_at_checked(2).unwrap_or((part, ""));
+        name.push(u8::from_str_radix(code, 16).unwrap_or(b'?'));
+        name.extend(rest.bytes());
+    }
+
+    String::from_utf8_lossy(&name).into()
+}
+
+/// The deployment that is in the way of another one.
+struct Blocker {
+    // Busy or Interrupted.
+    outcome: Outcome,
+    started_at: u64,
+    app_name: String,
+}
+
+impl Blocker {
+    /// Reads a reason like `busy-<start>-<app>`. The other reasons have no dashes.
+    fn parse(reason: &str) -> Option<Self> {
+        let (kind, rest) = reason.split_once('-')?;
+        let (started_at, app_name) = rest.split_once('-')?;
+
+        Some(Blocker {
+            outcome: match kind {
+                "busy" => Outcome::Busy,
+                "interrupted" => Outcome::Interrupted,
+                _ => return None,
+            },
+            started_at: started_at.parse().ok()?,
+            app_name: local_name(app_name),
+        })
+    }
+
+    /// Why a deployment was refused at the time `now` of the server.
+    fn message(&self, now: u64, target: &Target) -> String {
+        let Blocker {
+            started_at,
+            app_name,
+            ..
+        } = self;
+        let ago = time_ago(now.saturating_sub(*started_at));
+        let same_group = if app_name == target.app_name {
+            String::new()
+        } else {
+            format!(", and {} is in the same group", target.app_name)
+        };
+
+        if self.outcome == Outcome::Interrupted {
+            return format!(
+                "the last deployment of {app_name}, started {ago}, stopped before it saved a result{same_group}. Some of its steps may have run or may still be running. Nothing was started now. {}",
+                self.advice(target)
+            );
+        }
+
+        let next_step = match self.command_hint("status", target) {
+            Some(command) => format!("Wait for its result: {command}"),
+            None => format!(
+                "{app_name} is not in your configuration for this server, so ask the person who deploys it or try again later"
+            ),
+        };
+
+        format!(
+            "a deployment of {app_name} is already running, it started {ago}{same_group}. Nothing was started now. {next_step}"
+        )
+    }
+
+    /// What to do after an interrupted deployment before the next one.
+    fn advice(&self, target: &Target) -> String {
+        let check = match self.command_hint("logs", target) {
+            Some(command) => format!("Check the server and the log: {command}"),
+            None => format!(
+                "Check the server with the person who deploys {}, because it is not in your configuration for this server",
+                self.app_name
+            ),
+        };
+
+        format!(
+            "{check}. When a person has decided that the server is ready for a new deployment, use: {}",
+            command_hint("deploy --ignore-interrupted", target)
+        )
+    }
+
+    /// Nothing when this configuration does not have the app on the same server. Somebody else,
+    /// with another configuration, has deployed it.
+    fn command_hint(&self, command: &str, target: &Target) -> Option<String> {
+        let app = target.config.apps.get(&self.app_name)?;
+        let server = target.config.servers.get(&app.server)?;
+        let is_same = server.host == target.server.host
+            && server.port == target.server.port
+            && server.user == target.server.user;
+
+        is_same.then(|| {
+            command_hint(
+                command,
+                &Target {
+                    app_name: &self.app_name,
+                    ..*target
+                },
+            )
+        })
+    }
 }
 
 /// The command to show in a message, ready to be copied.
@@ -1036,6 +1197,8 @@ fn command_hint(command: &str, target: &Target) -> String {
 enum Stage {
     NotStarted,
     Refused(String),
+    // With the time of the server.
+    Blocked(Blocker, u64),
     Started,
     Interrupted,
     Finished(i32),
@@ -1078,7 +1241,12 @@ fn follow(
                 }
 
                 if let Some((_, reason)) = text.rsplit_once(REFUSED) {
-                    stage = Stage::Refused(reason.into());
+                    let (reason, now) = reason.split_once(' ').unwrap_or((reason, ""));
+
+                    stage = match Blocker::parse(reason) {
+                        Some(blocker) => Stage::Blocked(blocker, now.parse().unwrap_or_default()),
+                        None => Stage::Refused(reason.into()),
+                    };
                     continue;
                 }
 
@@ -1175,7 +1343,11 @@ fn cannot_start_ssh(error: &io::Error) -> String {
 }
 
 /// Runs the deployment. An error means that the command did not start.
-fn deploy(target: &Target, output: &LogOutput) -> Result<(Outcome, String), Box<dyn Error>> {
+fn deploy(
+    target: &Target,
+    ignore_interrupted: bool,
+    output: &LogOutput,
+) -> Result<(Outcome, String), Box<dyn Error>> {
     let has_terminal = has_terminal();
     let mut ssh = ssh_command(target.server, has_terminal);
     let stdout = match output.progress {
@@ -1188,7 +1360,12 @@ fn deploy(target: &Target, output: &LogOutput) -> Result<(Outcome, String), Box<
     let mut child = ssh
         .arg("--")
         .arg(&target.server.host)
-        .arg(remote_command("deploy", target.app_name, target.app))
+        .arg(remote_command(
+            "deploy",
+            target.app_name,
+            target.app,
+            ignore_interrupted,
+        ))
         .stdin(Stdio::piped())
         .stdout(stdout)
         .stderr(Stdio::piped())
@@ -1244,12 +1421,31 @@ fn show_status(target: &Target) -> Result<Report, Box<dyn Error>> {
         Err(report) => return Ok(report),
     };
 
-    let (outcome, message) = describe(&record, target);
+    let (outcome, mut message) = describe(&record, target);
+
+    if let Some(time) = record.blocked_at {
+        message.push_str(&format!(
+            ". A scheduled deployment of {} did not start {}, because this one was running",
+            target.app_name,
+            time_ago(record.now.saturating_sub(time))
+        ));
+
+        // After an interruption the server has to be checked first.
+        if outcome != Outcome::Interrupted {
+            message.push_str(&format!(". {SCHEDULE_AGAIN}"));
+        }
+    }
+
     let mut report = Report::new(outcome, message);
 
     // For deploy it means that the job was accepted, here that there is no result yet.
     if outcome == Outcome::Scheduled {
         report.exit_code = Outcome::Running.exit_code();
+    }
+
+    // Repeated without a look at the server, it would not start again.
+    if Blocker::parse(&record.reason).is_some_and(|it| it.outcome == Outcome::Interrupted) {
+        report.retry_safe = false;
     }
 
     // Until a deployment starts, its record has only the time when it was requested.
@@ -1320,7 +1516,7 @@ fn read_record(
     let mut child = ssh_command(server, has_terminal)
         .arg("--")
         .arg(&server.host)
-        .arg(remote_command(action, target.app_name, target.app))
+        .arg(remote_command(action, target.app_name, target.app, false))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1416,6 +1612,8 @@ fn describe(record: &Record, target: &Target) -> (Outcome, String) {
         .map(|time| time_ago(record.now.saturating_sub(time)))
         .unwrap_or_default();
 
+    let blocker = Blocker::parse(&record.reason);
+
     match (record.state.as_str(), record.exit_status) {
         ("finished", Some(0)) => (
             Outcome::Success,
@@ -1459,12 +1657,27 @@ fn describe(record: &Record, target: &Target) -> (Outcome, String) {
                     "the scheduled deployment of {app_name} did not start {ago}, because its record could not be saved in the home directory of {} on the server. Check its permissions and the free disk space",
                     target.server.user
                 ),
+                "hardlink" => format!(
+                    "the scheduled deployment of {app_name} did not start {ago}, because {}",
+                    no_hard_link(target.server)
+                ),
                 "queue" => format!(
                     "the deployment of {app_name} scheduled {ago} did not start, because its job is no longer in the at queue of the server"
                 ),
-                _ => format!(
-                    "the last deployment of {app_name} did not start {ago}, because the connection was lost before it"
-                ),
+                _ => match blocker {
+                    Some(blocker) if blocker.outcome == Outcome::Interrupted => format!(
+                        "the scheduled deployment of {app_name} did not start {ago}, because the last deployment of {} was interrupted before it. {}",
+                        blocker.app_name,
+                        blocker.advice(target)
+                    ),
+                    Some(blocker) => format!(
+                        "the scheduled deployment of {app_name} did not start {ago}, because a deployment of {} was running at that time. {SCHEDULE_AGAIN}",
+                        blocker.app_name
+                    ),
+                    None => format!(
+                        "the last deployment of {app_name} did not start {ago}, because the connection was lost before it"
+                    ),
+                },
             },
         ),
         ("none", _) => (
@@ -1478,6 +1691,13 @@ fn describe(record: &Record, target: &Target) -> (Outcome, String) {
             "the server gave an answer that this version of deployraft does not understand".into(),
         ),
     }
+}
+
+fn no_hard_link(server: &Server) -> String {
+    format!(
+        "deployraft cannot create a hard link in the home directory of {} on the server, which it needs to stop two deployments from running at the same time. The file system may not support hard links, or the disk may be full",
+        server.user
+    )
 }
 
 fn time_ago(seconds: u64) -> String {
@@ -1539,6 +1759,7 @@ fn interpret(
                 "the server did not accept the scheduled job, at ended with exit status {code}. Check the output and atq on the server before running it again"
             ),
         ),
+        (Stage::Blocked(blocker, now), _) => (blocker.outcome, blocker.message(*now, target)),
         (Stage::Refused(reason), _) if reason == "at" => (
             Outcome::ConfigError,
             "at is not installed on the server. Nothing was started".into(),
@@ -1552,6 +1773,10 @@ fn interpret(
             Outcome::ConfigError,
             "the account cannot read /proc on the server, for example because it is limited to a chroot. deployraft needs it to tell whether a deployment is running. Nothing was started"
                 .into(),
+        ),
+        (Stage::Refused(reason), _) if reason == "hardlink" => (
+            Outcome::ConfigError,
+            format!("{}. Nothing was started", no_hard_link(server)),
         ),
         (Stage::Refused(reason), _) if reason == "record" => (
             Outcome::ConfigError,
@@ -1732,6 +1957,7 @@ mod tests {
                 config_path: Some("a.toml".into()),
                 verbose: true,
                 json: true,
+                ignore_interrupted: false,
             };
 
             assert_eq!(parse(&args).unwrap(), expected, "{args:?}");
@@ -1748,6 +1974,10 @@ mod tests {
             (vec!["apps", "api"], "apps takes no arguments"),
             (vec!["apps", "--", "api"], "apps takes no arguments"),
             (vec!["apps", "--jsn"], "unknown option: --jsn"),
+            (
+                vec!["status", "api", "--ignore-interrupted"],
+                "--ignore-interrupted works only with deploy",
+            ),
         ] {
             let error = parse(&args).unwrap_err();
 
@@ -1824,7 +2054,7 @@ mod tests {
         };
 
         let app = config().apps.remove("api").unwrap();
-        let command = remote_command("deploy", "api", &app);
+        let command = remote_command("deploy", "api", &app, false);
         // Older bash prints the text of a killed command.
         assert!(command.contains("3<&-; } 2>/dev/null"), "{command}");
         // Older dash and BusyBox run the command instead of checking it.
@@ -1834,7 +2064,7 @@ mod tests {
         assert!(!command.contains(['\n', '!']), "{command}");
         assert!(!command.contains("\\\\"), "{command}");
         // A check needs no command, which may contain secrets.
-        assert!(!remote_command("status", "api", &app).contains("SECRET"));
+        assert!(!remote_command("status", "api", &app, false).contains("SECRET"));
 
         let asks_in_a_window = |has_terminal| {
             !ssh_command(&server, has_terminal)
@@ -1853,8 +2083,12 @@ mod tests {
 
     #[test]
     fn keeps_app_names_apart_and_ready_to_copy() {
-        assert_eq!(record_name("My-app_1"), "My-app_1");
-        assert_eq!(record_name("../a b"), "%2E%2E%2Fa%20b");
+        assert_eq!(server_name("My-app_1"), "My-app_1");
+        assert_eq!(server_name("../a b"), "%2E%2E%2Fa%20b");
+
+        for name in ["My-app_1", "../a b", "100%", "sklep żółty"] {
+            assert_eq!(local_name(&server_name(name)), name);
+        }
 
         let config: Config = toml::from_str(
             r#"
@@ -1865,6 +2099,11 @@ mod tests {
             [apps]
             api = { server = "test", directory = "/srv/api", command = "make" }
             "-a b" = { server = "test", directory = "/srv/api", command = "make" }
+            elsewhere = { server = "other", directory = "/srv/api", command = "make" }
+            [servers.other]
+            host = "other.example.com"
+            user = "deploy"
+            auth = "key"
             "#,
         )
         .unwrap();
@@ -1880,6 +2119,23 @@ mod tests {
             hint("api", Some("./my config.toml")),
             "deployraft --config './my config.toml' status api"
         );
+
+        // Another person may deploy an app of the group that this configuration does not have.
+        let names = ["api".to_string()];
+        let target = find_target(&config, None, &names).unwrap();
+
+        for (blocker, next_step) in [
+            ("busy-60--a%20b", "result: deployraft status -- '-a b'"),
+            ("busy-60-elsewhere", "ask the person who deploys it"),
+            ("busy-60-unknown", "ask the person who deploys it"),
+            ("interrupted-60-api", "the log: deployraft logs api."),
+            ("interrupted-60-unknown", "person who deploys unknown,"),
+        ] {
+            let message = Blocker::parse(blocker).unwrap().message(180, &target);
+
+            assert!(message.contains(next_step), "{message}");
+            assert!(message.contains("started 2 min ago"), "{message}");
+        }
     }
 
     #[test]

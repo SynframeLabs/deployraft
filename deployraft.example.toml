@@ -15,6 +15,7 @@ server = "production"
 directory = "/srv/website"
 command = "git pull --ff-only"
 # at = "22:30"
+# group = "website"
 
 [apps.preview]
 server = "staging"
