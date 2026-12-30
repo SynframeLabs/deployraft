@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stops before taking the lock of a group until a test creates the file.
+case "$2" in
+    */group-*)
+        : >"$HOME/stopped"
+        until [ -e "$HOME/go" ]; do sleep 0.1; done
+        ;;
+esac
+
+PATH=${PATH#*slow-bin:}
+exec ln "$@"

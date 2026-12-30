@@ -12,12 +12,13 @@ use std::time::Duration;
 
 const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/bin");
 const FAKE_AT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/at-bin");
+const SLOW_LN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/slow-bin");
 
 // Everything the remote script and the fake programs use, so that at is missing unless a test
 // adds it, also on a computer that has it.
-const TOOLS: [&str; 13] = [
-    "cat", "date", "git", "grep", "mkdir", "mkfifo", "mktemp", "mv", "rm", "sed", "setsid",
-    "sleep", "tail",
+const TOOLS: [&str; 15] = [
+    "cat", "date", "git", "grep", "ln", "mkdir", "mkfifo", "mktemp", "mv", "rm", "sed", "setsid",
+    "sleep", "sync", "tail",
 ];
 
 struct Sandbox {
@@ -68,11 +69,19 @@ impl Sandbox {
         } else {
             "check.toml"
         });
+        let group = if app.contains("group =") {
+            ""
+        } else {
+            "group = \"the web\"\n"
+        };
+
         fs::write(
             &config,
             format!(
                 "[servers.test]\nhost = \"example.com\"\nuser = \"deploy\"\nauth = \"key\"\n\
-                 [apps.api]\nserver = \"test\"\n{app}"
+                 [apps.api]\nserver = \"test\"\n{group}{app}\n\
+                 [apps.website]\nserver = \"test\"\n{group}{app}\n\
+                 [apps.other]\nserver = \"test\"\n{app}"
             ),
         )
         .unwrap();
@@ -104,6 +113,23 @@ impl Sandbox {
 
     fn status(&self) -> Value {
         json(&self.check(&["status", "api", "--json"], &[]))
+    }
+
+    /// Starts the scheduled job. As at does, it is read from standard input.
+    fn start_job(&self, job: &str, path: &str) -> Child {
+        let job = self.home().join(job);
+        let child = Command::new("/bin/sh")
+            .stdin(fs::File::open(&job).unwrap())
+            .env("PATH", path)
+            .env("HOME", self.home())
+            .spawn()
+            .unwrap();
+        fs::remove_file(job).unwrap();
+        child
+    }
+
+    fn run_job(&self, path: &str) -> bool {
+        self.start_job("job", path).wait().unwrap().success()
     }
 
     fn app(&self, command: &str) -> String {
@@ -201,7 +227,12 @@ fn tells_what_happened_and_whether_a_retry_is_safe() {
         ),
         (": > started", "restricted", 4, "unknown", ""),
     ] {
-        let output = sandbox.deploy(&sandbox.app(command), &["--json"], &[("FAKE_SSH", ssh)]);
+        // One of them is interrupted.
+        let output = sandbox.deploy(
+            &sandbox.app(command),
+            &["--json", "--ignore-interrupted"],
+            &[("FAKE_SSH", ssh)],
+        );
         let report = json(&output);
         let context = format!("{command} {ssh}: {report}");
 
@@ -277,6 +308,10 @@ fn reports_a_problem_found_before_the_command_starts() {
             "directory = \"relative\"\ncommand = \"true\"\n",
             "directory must be an absolute path",
         ),
+        (
+            "directory = \"/\"\ncommand = \"true\"\ngroup = \" \"\n",
+            "group must be nonempty",
+        ),
         ("directory = \"/\"\n", "invalid configuration"),
     ] {
         let output = sandbox.deploy(app, &["--json"], &[]);
@@ -313,17 +348,7 @@ fn schedules_a_job_that_leaves_a_record() {
         let output = sandbox.check(&["status", "api", "--json"], &[("PATH", &path)]);
         (output.status.code(), json(&output))
     };
-    // As at does, the job is read from standard input.
-    let run_job = || {
-        let status = Command::new("/bin/sh")
-            .stdin(fs::File::open(sandbox.home().join("job")).unwrap())
-            .env("PATH", &path)
-            .env("HOME", sandbox.home())
-            .status()
-            .unwrap();
-        fs::remove_file(sandbox.home().join("job")).unwrap();
-        status.success()
-    };
+    let run_job = || sandbox.run_job(&path);
 
     let (exit_code, report) = deploy("1");
     assert_eq!(exit_code, Some(1), "{report}");
@@ -468,6 +493,87 @@ fn a_scheduled_job_that_cannot_be_relied_on_is_not_called_waiting_or_safe() {
         text.contains("Next scheduled: Tue Dec 29 02:00:00 2020 (server time), late"),
         "{text}"
     );
+}
+
+#[test]
+fn a_scheduled_job_does_not_start_when_another_deployment_is_in_the_way() {
+    let sandbox = Sandbox::new("scheduled_refused");
+    let path = sandbox.path(&[FAKE_SSH, FAKE_AT]);
+    let environment = [("PATH", path.as_str()), ("FAKE_AT", "0")];
+    let app = sandbox.app("echo done >> runs; sleep 1") + "at = \"02:00\"\n";
+    let schedule = |name: &str, options: &[&str]| {
+        let arguments = [&["deploy", name, "--json"], options].concat();
+        let mut command = sandbox.command(&app, &arguments, &environment);
+        json(&command.output().unwrap())["result"].to_string()
+    };
+    let status = |name| json(&sandbox.check(&["status", name, "--json"], &environment));
+    let is_told = |report: &Value, text: &str| report["message"].as_str().unwrap().contains(text);
+
+    // Scheduling does not have to wait, only the job.
+    let mut child = sandbox.start_waiting(&[]);
+    assert_eq!(schedule("website", &[]), "\"scheduled\"");
+    assert!(!sandbox.run_job(&path));
+    let report = status("website");
+    assert_eq!(report["result"], "not_started", "{report}");
+    assert_eq!(report["retry_safe"], true, "{report}");
+    assert!(
+        is_told(&report, "a deployment of api was running"),
+        "{report}"
+    );
+
+    // Of the same app, whose status shows the deployment that is running and later its result.
+    let blocked = "scheduled deployment of api did not start";
+    assert_eq!(schedule("api", &[]), "\"scheduled\"");
+    assert!(!sandbox.run_job(&path));
+    let report = status("api");
+    assert_eq!(report["result"], "running", "{report}");
+    assert!(is_told(&report, blocked), "{report}");
+
+    // Somebody has scheduled it again.
+    assert_eq!(schedule("api", &[]), "\"scheduled\"");
+    let report = status("api");
+    assert_eq!(report["result"], "running", "{report}");
+    assert!(!is_told(&report, blocked), "{report}");
+    assert!(!sandbox.run_job(&path));
+    sandbox.finish();
+    child.wait().unwrap();
+    let report = status("api");
+    assert_eq!(report["result"], "success", "{report}");
+    assert!(is_told(&report, blocked), "{report}");
+
+    // The option does not cover an interruption that comes later.
+    let ignore = ["--ignore-interrupted"];
+    assert_eq!(schedule("website", &ignore), "\"scheduled\"");
+    sandbox.deploy(&sandbox.app("kill -9 $PPID"), &[], &[]);
+    let report = status("api");
+    assert_eq!(report["result"], "interrupted", "{report}");
+    assert!(!is_told(&report, blocked), "{report}");
+    assert!(!sandbox.run_job(&path));
+    let report = status("website");
+    assert_eq!(report["result"], "not_started", "{report}");
+    assert_eq!(report["retry_safe"], false, "{report}");
+    assert!(is_told(&report, "the last deployment of api"), "{report}");
+    assert!(is_told(&report, "--ignore-interrupted website"), "{report}");
+
+    assert_eq!(schedule("website", &[]), "\"interrupted\"");
+    assert!(!sandbox.app_directory().join("runs").exists());
+    assert_eq!(schedule("website", &ignore), "\"scheduled\"");
+    assert!(sandbox.run_job(&path));
+    assert_eq!(status("website")["result"], "success");
+
+    // Two jobs of one app for the same time.
+    assert_eq!(schedule("api", &[]), "\"scheduled\"");
+    fs::rename(sandbox.home().join("job"), sandbox.home().join("first")).unwrap();
+    assert_eq!(schedule("api", &[]), "\"scheduled\"");
+    let jobs = ["first", "job"].map(|job| sandbox.start_job(job, &path));
+    let started = jobs.map(|mut job| job.wait().unwrap().success());
+    assert_ne!(started[0], started[1]);
+    let report = status("api");
+    assert_eq!(report["result"], "success", "{report}");
+    assert!(is_told(&report, blocked), "{report}");
+
+    let runs = fs::read_to_string(sandbox.app_directory().join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 2, "{runs}");
 }
 
 #[test]
@@ -665,35 +771,142 @@ fn shows_the_deployment_that_ended_last() {
     fs::write(old.join("log"), "old").unwrap();
     assert_eq!(sandbox.status()["log_tail"], "old");
 
-    // One is interrupted before a newer one ends, another one after it.
-    let mut first = sandbox.start_waiting(&[]);
-    let shell = shell_process(&newest_record(&sandbox));
-    sandbox.deploy(
-        &sandbox.app(&format!("kill -9 {shell}; echo second")),
-        &[],
-        &[],
-    );
-    first.wait().unwrap();
-    assert_eq!(sandbox.status()["log_tail"], "second");
-
-    let mut first = sandbox.start_waiting(&[]);
-    let shell = shell_process(&newest_record(&sandbox));
-    sandbox.deploy(&sandbox.app("echo second"), &[], &[]);
-    kill("KILL", shell);
-    first.wait().unwrap();
+    sandbox.deploy(&sandbox.app("kill -9 $PPID"), &[], &[]);
     assert_eq!(sandbox.status()["result"], "interrupted");
 
-    let mut first = sandbox.start_waiting(&[]);
-    let second = sandbox.deploy(&sandbox.app("echo second; exit 3"), &[], &[]);
-    assert_eq!(second.status.code(), Some(1));
-    assert_eq!(sandbox.status()["result"], "running");
-
-    sandbox.finish();
-    first.wait().unwrap();
-    assert_eq!(sandbox.status()["log_tail"], "first\nmore\nlast");
-
-    sandbox.deploy(&sandbox.app("echo third; exit 3"), &[], &[]);
+    sandbox.deploy(
+        &sandbox.app("echo third; exit 3"),
+        &["--ignore-interrupted"],
+        &[],
+    );
     assert_eq!(sandbox.status()["log_tail"], "third");
+}
+
+#[test]
+fn runs_only_one_of_the_deployments_that_start_together() {
+    let sandbox = Sandbox::new("together");
+    let app = sandbox.app("echo $$ >> runs; sleep 1");
+    let deploy = |name: &str| {
+        let mut command = sandbox.command(&app, &["deploy", name, "--json"], &[]);
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        command
+    };
+
+    for round in 1..=3 {
+        // Prepared first, so that they start as close to each other as possible.
+        let commands: Vec<_> = (0..5)
+            .flat_map(|_| [deploy("api"), deploy("website")])
+            .collect();
+        let children: Vec<_> = commands
+            .into_iter()
+            .map(|mut command| command.spawn().unwrap())
+            .collect();
+        let mut results: Vec<_> = children
+            .into_iter()
+            .map(|child| {
+                let output = child.wait_with_output().unwrap();
+                let report = json(&output);
+                (output.status.code().unwrap(), report["result"].to_string())
+            })
+            .collect();
+        results.sort();
+
+        assert_eq!(results[0], (0, "\"success\"".into()), "{results:?}");
+        assert!(
+            results[1..]
+                .iter()
+                .all(|result| *result == (5, "\"busy\"".into())),
+            "{results:?}"
+        );
+
+        let runs = fs::read_to_string(sandbox.app_directory().join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), round, "{runs}");
+    }
+
+    // One finds the lock free and stops. Before it goes on, a second one ends and a third starts.
+    let path = sandbox.path(&[SLOW_LN, FAKE_SSH]);
+    let slow = deploy("website").env("PATH", path).spawn().unwrap();
+    wait_until("the slow deployment to stop", || {
+        sandbox.home().join("stopped").exists()
+    });
+    assert!(deploy("api").status().unwrap().success());
+    let mut third = sandbox.start_waiting(&[]);
+    fs::write(sandbox.home().join("go"), "").unwrap();
+    let report = json(&slow.wait_with_output().unwrap());
+    assert_eq!(report["result"], "busy", "{report}");
+    sandbox.finish();
+    assert!(third.wait().unwrap().success());
+}
+
+#[test]
+fn refuses_to_overlap_or_to_follow_an_interrupted_deployment() {
+    let sandbox = Sandbox::new("refused");
+    let app = sandbox.app("echo done >> runs");
+    let deploy = |arguments: &[&str]| {
+        let arguments = [&["deploy", "--json"], arguments].concat();
+        let output = sandbox.command(&app, &arguments, &[]).output().unwrap();
+        (output.status.code().unwrap(), json(&output))
+    };
+    let refused = |name: &str, exit_code, result: &str, messages: &[&str]| {
+        let (code, report) = deploy(&[name]);
+        let message = report["message"].as_str().unwrap();
+
+        assert_eq!(code, exit_code, "{report}");
+        assert_eq!(report["result"], result, "{report}");
+        assert_eq!(report["retry_safe"], result == "busy", "{report}");
+        assert!(message.contains("Nothing was started now"), "{report}");
+
+        for expected in messages {
+            assert!(message.contains(expected), "{expected}: {report}");
+        }
+    };
+
+    let mut child = sandbox.start_waiting(&[]);
+    refused("api", 5, "busy", &["a deployment of api is", " status api"]);
+    refused(
+        "website",
+        5,
+        "busy",
+        &["of api is", "website is in the same group", " status api"],
+    );
+    assert_eq!(deploy(&["--ignore-interrupted", "api"]).0, 5);
+    // Somebody else has another group for the same app.
+    let other_group = app.clone() + "group = \"another\"\n";
+    let output = sandbox.deploy(&other_group, &[], &[]);
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(deploy(&["other"]).0, 0);
+    // The refused ones leave nothing behind.
+    assert_eq!(fs::read_dir(sandbox.records()).unwrap().count(), 1);
+
+    let shell = shell_process(&newest_record(&sandbox));
+    kill("KILL", shell);
+    child.wait().unwrap();
+    refused(
+        "api",
+        4,
+        "interrupted",
+        &[
+            "the last deployment of api",
+            " logs api",
+            " deploy --ignore-interrupted api",
+        ],
+    );
+    refused(
+        "website",
+        4,
+        "interrupted",
+        &[" logs api", " deploy --ignore-interrupted website"],
+    );
+    assert_eq!(deploy(&["other"]).0, 0);
+
+    // Somebody has checked the server, so the next ones run as usual.
+    assert_eq!(deploy(&["website", "--ignore-interrupted"]).0, 0);
+    assert_eq!(deploy(&["api"]).0, 0);
+    let runs = fs::read_to_string(sandbox.app_directory().join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 4);
+
+    // Ends the command that has outlived its shell.
+    sandbox.finish();
 }
 
 #[test]

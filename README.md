@@ -9,7 +9,7 @@ $ deployraft status website   # is it still running, how did it end
 $ deployraft api-nightly      # queue the API deploy for 02:00 server time
 ```
 
-A deployment goes on when the connection is lost, and its result and log wait for you on the server.
+A deployment goes on when the connection is lost, and its result and log wait for you on the server. A second one of the same app cannot start in the meantime.
 
 No agent on the server: it only needs SSH, `/bin/sh`, `/proc`, a home directory the account can write to and, for scheduling, `at`.
 
@@ -76,6 +76,7 @@ at = "03:30"
 | `directory` | Absolute path on the server where the command runs |
 | `command` | Shell command to run, required |
 | `at` | Schedule the command at `HH:MM` server time instead of running it now |
+| `group` | Any name. Apps with the same `group`, server and account are never deployed at the same time, for example because they share a directory |
 
 Passwords are never stored. SSH asks for them, and for key passphrases, in the terminal. Host keys are verified by OpenSSH as usual.
 
@@ -113,8 +114,8 @@ The exit status tells scripts and CI what happened. `status` uses the same numbe
 | `1` | The command failed, `at` did not accept the job, or `status` found a deployment that did not start. | Check the output first, some steps may have run. |
 | `2` | Wrong arguments or configuration, a syntax error in the command, no such directory, no `at` or no place for the record on the server, or a local problem, for example with the log. `deploy` started nothing. | After `deploy` yes, when the problem is fixed. |
 | `3` | deployraft could not connect or log in, or was stopped before that. `deploy` started nothing. | After `deploy` yes. |
-| `4` | Unknown: deployraft stopped waiting, the deployment was interrupted on the server or a scheduled job is late. For `status` also: the server has no record of a deployment. | Not before checking `deployraft status`, the command may still be running. |
-| `5` | Only `status`: the deployment is running or waits for its time. | No, wait for its result. |
+| `4` | Unknown: deployraft stopped waiting, the deployment was interrupted on the server or a scheduled job is late. `deploy` also ends with it, without starting anything, when the last deployment was interrupted. For `status` also: the server has no record of a deployment. | Not before checking `deployraft status`, the command may still be running. |
+| `5` | `status`: the deployment is running or waits for its time. `deploy`: another deployment of the app or its group is running, nothing was started. | Wait for the result of the one that is running. After that yes. |
 
 Any other exit status, or no JSON with `--json`, means that deployraft itself was interrupted. After Ctrl+C it is `130`, so that a loop in a shell does not go on to the next deployment. Treat it like `4`.
 
@@ -138,14 +139,45 @@ Commit: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 | `SUCCESS`, `FAILURE` | The command ended, with this result. |
 | `INTERRUPTED` | The deployment stopped before it saved a result, for example because the server restarted. Some steps may have run, check the server. |
 | `SCHEDULED` | The job waits in the `at` queue. |
-| `NOT STARTED` | The connection was lost just before the start, or the scheduled job was removed from the queue, could not open the directory or could not save its record. |
+| `NOT STARTED` | The connection was lost just before the start, or the scheduled job was removed from the queue, could not open the directory, could not save its record, or found another deployment running or interrupted. |
 | `NO RECORD` | The server knows no deployment of this app, for example before the first one with this version of deployraft. |
 | `UNKNOWN` | The time of a scheduled job has passed, but it did not start. Check that the `at` service, `atd`, is running. |
 
-- **Ctrl+C does not stop a deployment.** To stop it, end its processes on the server.
-- **Do not start it again before checking its state.** Nothing stops two deployments of the same app from running at the same time. `status` and `logs` then show one that is still running, and later the one that ended last.
+- **Ctrl+C does not stop a deployment.** To stop it, end its processes on the server. It then counts as interrupted, or as failed when its command ended first.
 - **A forwarded SSH agent is gone after a disconnection.** A later `git pull` then fails, use a deploy key on the server.
 - **`INTERRUPTED` after every disconnection** means that the server ends all processes of a user who logs out, `KillUserProcesses=yes` in systemd. Ask its administrator to add your account to `KillExcludeUsers=` in `/etc/systemd/logind.conf`, for example `KillExcludeUsers=root deploy`, and to restart `systemd-logind`. Until then stay connected or schedule the deployment.
+
+### One deployment at a time
+
+While a deployment of an app is running, another one of the same app is refused and nothing starts:
+
+```text
+$ deployraft deploy website
+BUSY: a deployment of website is already running, it started 2 min ago. Nothing was started now. Wait for its result: deployraft status website
+```
+
+Apps that must not be deployed at the same time, for example because they share a directory or a database, can have the same `group`:
+
+```toml
+[apps.website]
+server = "production"
+directory = "/srv/website"
+command = "git pull --ff-only && npm ci && npm run build"
+group = "website"
+
+[apps.website-content]
+server = "production"
+directory = "/srv/website"
+command = "git pull --ff-only"
+group = "website"
+```
+
+- **An interrupted deployment stops the next ones,** also those of its group, because nobody knows which of its steps have run. Check the server and `deployraft logs website`, then use `deployraft deploy website --ignore-interrupted` once.
+- **A failed one does not.** Its command has ended, and the log says how.
+- **This works per server and SSH account.** Deployments with another account, without deployraft or with a version of it that does not know `group` are not noticed, so everyone should update it.
+- **Everyone needs the same `group`.** It is a part of your configuration file, so a colleague whose file does not have it is stopped only by a deployment of the same app.
+
+### Commands on the server
 
 Commands run with `/bin/sh` in the app directory, without a terminal or standard input:
 
@@ -173,8 +205,8 @@ With `--json`, standard output contains exactly one JSON object, also when the a
 
 | Field | Meaning |
 | --- | --- |
-| `result` | `success`, `scheduled`, `command_failed`, `config_error`, `connection_failed` or `unknown`. `status` adds `running`, `interrupted`, `not_started` and `no_record`. The exit status matches it, as in the table above. |
-| `retry_safe` | `true` only when the command certainly did not start. After a failed `status` or `logs` it is always `false`, because the deployment may be running. |
+| `result` | `success`, `scheduled`, `command_failed`, `config_error`, `connection_failed`, `unknown`, `busy` when another deployment is running, or `interrupted` when the last one was interrupted. `status` never gives `busy` and adds `running`, `not_started` and `no_record`. The exit status matches it, as in the table above. |
+| `retry_safe` | `true` only when the command certainly did not start and nothing has to be checked first. With `busy` wait until the other deployment ends. After a failed `status` or `logs` it is always `false`, because the deployment may be running. |
 | `message` | The result in words, with a hint what to do. |
 | `log_path` | The log on your computer, or `null` when there is none, as always for `status`. After a lost connection the full log is only on the server. |
 | `log_tail` | The last 50 lines printed by SSH and the command, at most 16 KB, or `null`. |
@@ -197,6 +229,7 @@ A coding agent that runs deployraft in your terminal can check things on its own
 - **Do not allow `deployraft` or `deployraft --json` as a whole, and do not only block `deployraft deploy`.** The short form `deployraft website` deploys too.
 - **Tell the agent to put `--json` after the command,** as in `deployraft apps --json`, so that the permission still matches. It then sees what happened, the last lines of the output and whether it may run the deployment again.
 - **A time limit of the agent does not stop a deployment.** Tell the agent to use `deployraft status APP --json` until the exit status is not `5`, and never to deploy again because the first run took too long.
+- **`--ignore-interrupted` is a decision for a person.** Tell the agent to ask you before using it, also when it may deploy on its own.
 - **The agent sees what your commands print.** `status` and `logs` show it the output of the deployment, so keep secrets out of it.
 - **This prevents mistakes, not misuse.** An agent that can use your SSH key can connect to the server without deployraft.
 
@@ -205,6 +238,7 @@ A coding agent that runs deployraft in your terminal can check things on its own
 With `at = "HH:MM"`, deployraft submits the command to the server's `at` queue instead of running it. The job runs once, today or tomorrow if that time has already passed, in the server's timezone. The server's confirmation, including the chosen date, is saved in the log.
 
 - `deploy` only confirms that the job was queued. `deployraft status APP` shows the planned date and later the result, `deployraft logs APP` the log. Running the same app again queues another job.
+- A job does not wait. When another deployment of the app or its group is running at that time, or the last one was interrupted, the job does not start, also not later, and `deployraft status APP` says why. Give the apps of one group times that are far enough apart.
 - A job queued by a version of deployraft without `status` leaves no record.
 - The output goes to the record, so `at` does not send it by mail.
 - The job runs after you disconnect, so a forwarded SSH agent is gone by then. A `git pull` needs a deploy key on the server.
@@ -217,6 +251,8 @@ The server keeps a record of each deployment in `~/.local/state/deployraft/deplo
 - Only this account can read the records, because the output may contain confidential data.
 - Records belong to the name of the app and the SSH account. Everyone who deploys an app under the same name with the same account sees the same records, so give different apps different names.
 - A deployment does not start when its record cannot be saved, for example on a full disk.
+
+Next to the records, in `~/.local/state/deployraft/locks`, the server keeps who deployed last, so that two deployments cannot overlap. There is nothing to clean up there, also after a restart of the server.
 
 On your computer each deployment writes a log to `~/.local/state/deployraft/logs` (or `$XDG_STATE_HOME/deployraft/logs`): the app, server, directory, start and end time, SSH output and the result. It ends where the connection ended, the log on the server is complete. These files are readable only by you and are kept until you delete them.
 

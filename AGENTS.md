@@ -36,6 +36,7 @@ Results:
 - An unknown or interrupted result is never reported as success, and the message never suggests simply running the deployment again.
 - A deployment does not depend on the connection. Losing it, Ctrl+C or a closed output ends only the waiting, and the result is saved on the server.
 - "Running" comes from a live process, never only from a saved record.
+- Deployments of one app, and of the apps in one group, never overlap, also when two start at the same moment. After an interrupted one the next starts only with `--ignore-interrupted`.
 - Deployraft never repeats a deployment command on its own.
 - A nonzero exit status always means that the deployment is not confirmed as successful.
 - A retry is called safe only when the deployment command certainly did not start. A failed check never calls it safe.
@@ -43,7 +44,6 @@ Results:
 
 For features deployraft does not have yet:
 
-- A lock against overlapping deployments also holds when two start at the same moment.
 - A restriction of access is enforced on the server, not only by the local configuration.
 
 The pull request that adds such a feature moves its rule to the lists above.
